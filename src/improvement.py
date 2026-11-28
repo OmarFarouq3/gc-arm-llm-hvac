@@ -15,7 +15,7 @@ A transaction is a set of such items (one per 15-min row).
 `bins` is either a sequence of bin labels aligned with the transactions, or a variable
 name such as "OA_TEMP": the transaction's item for that variable is then its bin.
 
-Settings in config.yaml -> improvement (n_bins, vote_runs).
+Settings in config.yaml -> improvement (lift_tol, min_bin_count, confounder_vars, n_bins, vote_runs).
 Run: python src/improvement.py   (toy demo)   |   python tests/test_improvement.py
 
 Owner: Member C
@@ -28,8 +28,33 @@ from typing import Hashable, Iterable, Sequence
 import numpy as np
 import pandas as pd
 
-LIFT_TOL = 0.1       # our choice: |lift - 1| <= 0.1 counts as "no association"
-MIN_BIN_COUNT = 5    # our choice: a bin needs >= 5 rows with the antecedent and with the consequent
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+DEFAULTS = {
+    "lift_tol": 0.1,                          # our choice: |lift - 1| <= 0.1 counts as "no association"
+    "min_bin_count": 5,                       # our choice: a bin needs >= 5 rows with the antecedent and with the consequent
+    "confounder_vars": ["OA_TEMP", "OA_TEMP_WB"],   # dry-bulb drives the CHW reset, wet-bulb the tower
+    "n_bins": 5,
+}
+
+
+def load_settings(config_path=ROOT / "config.yaml") -> dict:
+    """DEFAULTS updated with config.yaml -> improvement."""
+    s = dict(DEFAULTS)
+    p = Path(config_path)
+    if p.exists():
+        import yaml
+        cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        s.update({k: v for k, v in (cfg.get("improvement") or {}).items() if v is not None})
+    return s
+
+
+SETTINGS = load_settings()
+LIFT_TOL = float(SETTINGS["lift_tol"])
+MIN_BIN_COUNT = int(SETTINGS["min_bin_count"])
+CONFOUNDER_VARS = list(SETTINGS["confounder_vars"])
 
 
 def _bin_of(transaction: Iterable[str], var: str) -> str | None:
@@ -85,22 +110,38 @@ def stratified_lift(rule: dict, transactions: Sequence[Iterable[str]], bins,
     return pd.DataFrame(rows).set_index("bin")
 
 
+def _rule_vars(rule: dict) -> set[str]:
+    return {i.split("=", 1)[0] for i in list(rule["antecedent"]) + list(rule["consequent"])}
+
+
 def flag_confounded(rule: dict, transactions: Sequence[Iterable[str]], bins,
-                    tol: float = LIFT_TOL, min_count: int = MIN_BIN_COUNT) -> dict:
+                    tol: float = LIFT_TOL, min_count: int = MIN_BIN_COUNT,
+                    strat_var: str | None = None) -> dict:
     """Is the rule likely confounded by outdoor temperature?
+
+    Not applicable (returned as not confounded, 'applicable': False) when the rule itself
+    contains the stratifying variable (`bins` if it is a variable name, else `strat_var`) or
+    another confounder variable from config (improvement.confounder_vars). Such a rule, e.g.
+    OA_TEMP=hot => CHL_POW_1=high, describes weather driving load, which is a real effect.
 
     Flagged when the pooled lift is away from 1 (|lift - 1| > tol) but the stratified lift,
     the average of the within-bin lifts weighted by how often the antecedent occurs in each
     valid bin, is about 1 (|lift - 1| <= tol). A rule whose pooled lift is already ~1 is not
     flagged: it shows no association to explain.
 
-    Returns {'confounded', 'pooled_lift', 'stratified_lift', 'valid_bins', 'reason'}.
+    Returns {'confounded', 'applicable', 'pooled_lift', 'stratified_lift', 'valid_bins', 'reason'}.
     """
+    stratifier = bins if isinstance(bins, str) else strat_var
+    own = _rule_vars(rule) & ({stratifier} | set(CONFOUNDER_VARS) - {None})
+    if own:
+        return {"confounded": False, "applicable": False, "pooled_lift": float("nan"),
+                "stratified_lift": float("nan"), "valid_bins": 0,
+                "reason": f"not applicable: rule contains {', '.join(sorted(own))}"}
     ts = [set(t) for t in transactions]
     pooled = _counts(rule, ts)["lift"]
     table = stratified_lift(rule, ts, bins, min_count)
     valid = table[table["valid"]]
-    out = {"confounded": False, "pooled_lift": pooled, "stratified_lift": float("nan"),
+    out = {"confounded": False, "applicable": True, "pooled_lift": pooled, "stratified_lift": float("nan"),
            "valid_bins": len(valid)}
     if np.isnan(pooled) or abs(pooled - 1) <= tol:
         return {**out, "reason": "no pooled association"}

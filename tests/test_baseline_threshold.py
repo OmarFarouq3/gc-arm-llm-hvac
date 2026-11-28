@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 from src import baseline_threshold as bt
 
-S = bt.load_settings()
+S = dict(bt.DEFAULTS)   # fixed limits, so the tests do not depend on the calibrated config.yaml
 rng = np.random.default_rng(0)
 n = 1000
 idx = pd.date_range("2018-01-01", periods=n, freq="15min")
@@ -108,5 +108,31 @@ assert bt.classify_rule({"antecedent": ("CHL_COP_1=<1.8",), "consequent": ()}, S
 m = bt.detection_metrics([2, 3, 0, 0, -1, None], [1, 0, 0, 2, 1, 1])
 assert m["n"] == 4 and m["tp"] == 1 and m["fp"] == 1 and m["fn"] == 1
 assert abs(m["detection_accuracy"] - 0.5) < 1e-9 and abs(m["far"] - 0.5) < 1e-9
+
+# 9. rule items mined from this plant's intervals are recognised (fixed limits here, so the
+#    test does not depend on the calibrated values in config.yaml)
+S0 = {"limits": bt.DEFAULTS["limits"]}
+for item, expected in [("CT_APPROACH_1=>=9.8", 1), ("CT_APPROACH_1=[8,9.8)", 0),
+                       ("CHL_DT_1=<1.4", 1), ("CHL_DT_1=[1.4,3.6)", 1), ("CHL_DT_1=[3.6,5.6)", 0),
+                       ("CHL_COP_1=<1.9", 1), ("CHL_COP_1=[1.9,2.9)", 0)]:
+    assert bt.classify_rule({"antecedent": (item,), "consequent": ()}, S0)["anomaly"] == expected, item
+
+# 10. delta T is only checked while the chiller delivers real cooling (>= 50 kW):
+#     an idle chiller at ~0.1 degF delta T is not a fault
+idle = pd.DataFrame({"CHL_STA_1": [1.0] * 4, "CHL_DT_1": [0.1, 0.1, 2.0, 7.0],
+                     "CHL_COOL_1": [5.0, 5.0, 200.0, 600.0]})
+assert bt.flag_rows(idle, S)["low_delta_t"].tolist() == [False, False, True, False]
+assert bt.check_limits(idle, S).set_index("limit").loc["low_delta_t", "n"] == 2
+# CHL_COOL_i is derived when missing (flow * dT / 24 tons -> kW)
+d2 = bt.add_baseline_metrics(pd.DataFrame({"CHL_SW_TEMP_1": [44.0], "CHL_RW_TEMP_1": [54.0], "CHL_CW_FLOW_1": [240.0]}))
+assert abs(d2["CHL_COOL_1"].iloc[0] - 100 * bt.TONS_TO_KW) < 1e-9
+
+# 11. fault files come from the project-wide list in src/labels.py
+from src.labels import FAULT_FILES
+assert bt.FAULT_FILES is FAULT_FILES and "ChillerPlant_chiller_bias_2" in FAULT_FILES.values()
+
+# 12. suggest_limit: at most ~1% of healthy rows beyond the suggested value
+x = pd.Series(np.linspace(0, 10, 1001))
+assert bt.suggest_limit(x, {"low": 1}) == 0.1 and bt.suggest_limit(x, {"high": 1}) == 9.9
 
 print("all baseline_threshold tests passed")

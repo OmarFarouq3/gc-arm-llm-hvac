@@ -60,4 +60,16 @@ assert e.loc[0, "label"] is None and math.isnan(e.loc[0, "agreement"])
 b = pd.Series(im.temperature_bins(range(100), 5)).value_counts()
 assert len(b) == 5 and (b == 20).all()
 
+# 8. rules that contain the stratifying (or another weather) variable are not applicable
+weather = {"antecedent": ("OA_TEMP=" + oa_bin[0],), "consequent": ("CHL_POW_1=high",)}
+w = im.flag_confounded(weather, ts, "OA_TEMP")
+assert not w["confounded"] and not w["applicable"] and "OA_TEMP" in w["reason"], w
+w2 = im.flag_confounded({"antecedent": ("CHL_POW_1=high",), "consequent": ("OA_TEMP_WB=high",)}, ts, oa_bin)
+assert not w2["applicable"] and "OA_TEMP_WB" in w2["reason"], w2
+assert im.flag_confounded(confounded, ts, "OA_TEMP")["applicable"]
+
+# 9. settings come from config.yaml -> improvement
+assert im.LIFT_TOL == im.SETTINGS["lift_tol"] and im.MIN_BIN_COUNT == im.SETTINGS["min_bin_count"]
+assert im.CONFOUNDER_VARS == ["OA_TEMP", "OA_TEMP_WB"]
+
 print("all improvement tests passed")
