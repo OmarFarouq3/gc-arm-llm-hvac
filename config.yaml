@@ -26,7 +26,8 @@ graph:
 arm:
   min_support: 0.02        # paper: theta_s
   min_confidence: 0.3      # paper: theta_c
-  max_itemset_size: 4      # our choice, to bound runtime
+  max_itemset_size: 3     # our choice, to bound runtime
+  near_constant_support_threshold: 0.95  # remove items with support > 95%
 
 llm:
   model: qwen3.5:4b        # local model via Ollama (Member C); LLM_MODEL in .env overrides
