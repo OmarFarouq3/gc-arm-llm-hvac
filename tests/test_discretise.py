@@ -39,4 +39,15 @@ assert not any(i.startswith("CHL_SW_TEMP_1=") for i in tx[0])     # row 0 has no
 assert not any("nan" in i for t in tx for i in t)
 # 6. at most max_bins intervals per variable
 assert all(len(v["breaks"]) <= dz.DEFAULTS["max_bins"] - 1 for v in specs.values() if v["type"] == "interval")
+# 7. alarm limits of the threshold baseline become design breakpoints
+s2 = {**dz.DEFAULTS, "alarm_limits": [{"name": "low_cop", "pattern": r"^CHL_COP_\d$", "low": 2.0},
+                                      {"name": "high_approach", "pattern": r"^CT_APPROACH_\d$", "high": 11.0}]}
+assert dz.design_breakpoints("CT_APPROACH_1", s2) == [8.0, 11.0]      # DESIGN_BREAKPOINTS + alarm
+assert dz.design_breakpoints("CHL_COP_2", s2) == [2.0]                # alarm only
+assert dz.design_breakpoints("CHL_COP_2") == []                       # no settings -> no alarm cut
+df2 = pd.DataFrame({"CHL_COP_1": rng.normal(2.5, 0.4, n), "PLANT_COP": df["PLANT_COP"]})
+sp = dz.fit_breakpoints(df2, s=s2)
+assert 2.0 in sp["CHL_COP_1"]["breaks"]
+tx2 = dz.to_transactions(dz.discretise(df2, sp))
+assert any("CHL_COP_1=<2" in t for t in tx2)                          # an item wholly below the alarm limit
 print("All discretisation tests passed.")

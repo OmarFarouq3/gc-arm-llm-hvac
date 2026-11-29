@@ -72,16 +72,31 @@ def load_settings(config_path="config.yaml") -> dict:
         if p.exists():
             cfg = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
             s.update(cfg.get("discretise") or {})
+            # Alarm limits of the threshold baseline (config.yaml -> baseline.limits) are
+            # also design breakpoints, so the rule-level baseline can find an interval that
+            # lies entirely beyond each limit (paper Table 3 "extreme intervals").
+            s["alarm_limits"] = list((cfg.get("baseline") or {}).get("limits") or [])
     except Exception as e:  # a config problem should not stop the pipeline
         print(f"[discretise] could not read {config_path}: {e}; using defaults")
     return s
 
 
-def design_breakpoints(column: str) -> list[float]:
-    for pattern, bps in DESIGN_BREAKPOINTS.items():
+def design_breakpoints(column: str, s: dict | None = None) -> list[float]:
+    """Engineering breakpoints for a column: DESIGN_BREAKPOINTS plus the threshold
+    baseline's alarm limits (s["alarm_limits"], from config.yaml -> baseline.limits)."""
+    bps = []
+    for pattern, values in DESIGN_BREAKPOINTS.items():
         if re.match(pattern, column):
-            return list(bps)
-    return []
+            bps = list(values)
+            break
+    for limit in (s or {}).get("alarm_limits", []):
+        if re.match(limit.get("pattern", "$^"), column):
+            for key in ("low", "high"):
+                if key in limit:
+                    bps.append(float(limit[key]))
+            if "abs" in limit:
+                bps += [-float(limit["abs"]), float(limit["abs"])]
+    return sorted(set(bps))
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +198,7 @@ def fit_breakpoints(df: pd.DataFrame, columns: list[str] | None = None,
             continue
         if x.max() - x.min() < 1e-9:
             continue                                   # constant column: no information
-        design = [b for b in design_breakpoints(c) if x.min() < b < x.max()]
+        design = [b for b in design_breakpoints(c, s) if x.min() < b < x.max()]
         breaks, method = list(design), "design" if design else ""
         # entropy refinement against the efficiency band (not for the target itself)
         if has_target and c != s["target"]:

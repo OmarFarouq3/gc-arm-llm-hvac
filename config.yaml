@@ -39,6 +39,12 @@ rag:
   embedding_model: all-MiniLM-L6-v2
   top_k: 5
 
+labelling:                 # ground-truth scheme (report/labelling_scheme.md)
+  new_support: 0.02        # paper theta_s: below this support in the fault-free file a rule counts as new
+  stable_delta: 0.10       # our choice: |conf_F - conf_0| below this -> normal (label 0)
+  changed_delta: 0.20      # our choice: at or above this (or new) + affected variable -> anomaly
+  hops: 2                  # affected set = fault roots + nodes within 2 hops (same k as mining)
+
 labels:
   0: invalid / normal
   1: design anomaly
@@ -46,7 +52,9 @@ labels:
   3: performance degradation
 
 improvement:
-  confounder_vars: []      # e.g. outdoor wet-bulb temperature, filled in after data exploration
+  confounder_vars: [OA_TEMP, OA_TEMP_WB]   # dry-bulb drives the chilled-water reset, wet-bulb drives the tower
+  lift_tol: 0.1            # our choice: |lift - 1| <= 0.1 counts as "no association"
+  min_bin_count: 5         # our choice: a bin needs >= 5 rows with the antecedent and with the consequent
   n_bins: 5
   vote_runs: 5
   vote_temperature: 0.7
@@ -66,3 +74,11 @@ experiment:
   min_anomaly_per_file: 10   # our choice: keep anomalies represented in every file
   seed: 42
   handcheck_size: 50         # labelling_scheme.md section 5
+baseline:                  # threshold baseline for the paper's Table 3 (src/baseline_threshold.py, Member C)
+  min_consecutive: 1       # our choice: consecutive rows a limit must be broken before flagging (1 = no persistence)
+  limits:                  # units as in the LBNL data (degF); a running unit is flagged when it breaks a limit.
+                           # Limits are also bin boundaries in discretise.py: final before mining.
+    - {name: low_cop,       pattern: '^CHL_COP_\d$',     low: 2.0}    # default; set with  python -m src.baseline_threshold --calibrate  (<= ~1% of healthy windows)
+    - {name: high_approach, pattern: '^CT_APPROACH_\d$', high: 9.8}    # default; calibrated the same way
+    - {name: low_delta_t,   pattern: '^CHL_DT_\d$',      low: 3.6, min_cool_kw: 50}  # calibrated; only checked while the chiller cools >= 50 kW
+    - {name: setpoint_dev,  pattern: '^CHL_SPT_DEV_\d$', abs: 2.0}    # calibrated; |supply - set-point|
