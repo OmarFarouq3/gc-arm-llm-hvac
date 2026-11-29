@@ -57,7 +57,7 @@ improvement:
   min_bin_count: 5         # our choice: a bin needs >= 5 rows with the antecedent and with the consequent
   n_bins: 5
   vote_runs: 5
-  vote_temperature: 0.0
+  vote_temperature: 0.7
 
 seed: 42
 
@@ -69,6 +69,11 @@ discretise:
   target: PLANT_COP        # our choice: efficiency band used as the entropy target
   target_bins: 3           # low / medium / high
 
+experiment:
+  max_rules_per_file: 40     # our choice: 8 files x 40 = 320 rules (paper: 296)
+  min_anomaly_per_file: 10   # our choice: keep anomalies represented in every file
+  seed: 42
+  handcheck_size: 50         # labelling_scheme.md section 5
 baseline:                  # threshold baseline for the paper's Table 3 (src/baseline_threshold.py, Member C)
   min_consecutive: 1       # our choice: consecutive rows a limit must be broken before flagging (1 = no persistence)
   limits:                  # units as in the LBNL data (degF); a running unit is flagged when it breaks a limit.
