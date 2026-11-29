@@ -38,7 +38,7 @@ FAULTS = {
     "coolingtower_bias": (2, ("CT_SW_TEMP_1",)),
     "secondary_chilled_water_pressure_bias": (2, ("CWL_SEC_DP",)),
     "bypass_leakage": (2, ("TWV_CTRL",)),
-    "bypass_stuck": (2, ("TWV_CTRL",)),
+    "bypass_stuck": "ChillerPlant_bypass_stuck_050",   # stuck_075 = leakage_075 in practice (valve normally closed), see dataset_notes
     "coolingtower_PI": (2, ("CT_FAN_SPD_CTRL_1", "CT_FAN_SPD_CTRL_2", "CT_FAN_SPD_CTRL_3")),
     "coolingtower_fouling": (3, ("CT_SW_TEMP_1", "CT_APPROACH_1")),
     # chiller_fouling_065 fouls chiller 1: median CHL_COP_1 2.48 -> 1.48 vs the fault-free
