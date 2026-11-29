@@ -35,6 +35,13 @@ llm:
   runs: 3                  # paper: 3 runs per model
   max_reason_words: 60     # paper: reason <= 60 words
 
+  plant_context:             # our choice: normal ranges of this plant (fault-free year, 10th-90th percentile); same for every arm
+    - "Normal chiller COP in this plant is about 2.5 (typically 2.0-3.1); plant COP including pumps and fans is about 1.1 (typically 0.5-1.4). Textbook values of 4-6 do not apply to this plant."
+    - "Normal cooling tower approach is about 8.1 F (typically 7.2-9.4 F); the controller targets wet-bulb + 8 F and keeps tower water above 60 F, so the approach is large in cold weather."
+    - "Normal chilled-water delta T at real load is about 6.2 F (typically 2.1-8.6 F); at very low winter load chiller 1 idles with a delta T near 0, which is normal."
+    - "The chilled-water supply set-point is reset between 44 F (hot weather) and 54 F (mild weather) from outdoor dry-bulb temperature."
+    - "Chiller 1 runs almost all year (about 8,200 h); chiller 2 runs only at high summer load (about 1,100 h); chiller 3 almost never runs (about 40 h)."
+    
 rag:
   embedding_model: all-MiniLM-L6-v2
   top_k: 5
@@ -78,7 +85,8 @@ baseline:                  # threshold baseline for the paper's Table 3 (src/bas
   min_consecutive: 1       # our choice: consecutive rows a limit must be broken before flagging (1 = no persistence)
   limits:                  # units as in the LBNL data (degF); a running unit is flagged when it breaks a limit.
                            # Limits are also bin boundaries in discretise.py: final before mining.
-    - {name: low_cop,       pattern: '^CHL_COP_\d$',     low: 2.0}    # default; set with  python -m src.baseline_threshold --calibrate  (<= ~1% of healthy windows)
-    - {name: high_approach, pattern: '^CT_APPROACH_\d$', high: 9.8}    # default; calibrated the same way
-    - {name: low_delta_t,   pattern: '^CHL_DT_\d$',      low: 3.6, min_cool_kw: 50}  # calibrated; only checked while the chiller cools >= 50 kW
-    - {name: setpoint_dev,  pattern: '^CHL_SPT_DEV_\d$', abs: 2.0}    # calibrated; |supply - set-point|
+    - {name: low_cop,       pattern: '^CHL_COP_\d$',     low: 1.7}    # default; set with  python -m src.baseline_threshold --calibrate  (<= ~1% of healthy windows)
+    - {name: high_approach, pattern: '^CT_APPROACH_\d$', high: 12.3}    # default; calibrated the same way
+    - {name: low_delta_t,   pattern: '^CHL_DT_\d$',      low: 1.3, min_cool_kw: 50}  # calibrated; only checked while the chiller cools >= 50 kW
+    - {name: setpoint_dev,  pattern: '^CHL_SPT_DEV_\d$', abs: 1.0}    # calibrated; |supply - set-point|
+    
