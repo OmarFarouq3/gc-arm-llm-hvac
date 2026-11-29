@@ -99,6 +99,7 @@ Notes:
 - Most faults affect unit 1 (chiller 1, cooling tower 1).
 - No scenario corresponds to the paper's category 1 (design anomaly); our evaluation covers 3 of the 4
   categories.
+- bypass_stuck_075 and bypass_leakage_075 are practically identical (largest difference: 47 W of load; the valve signal is identical), because the three-way valve is normally commanded closed, so leaking 75% and being stuck at 75% pass the same flow. We use bypass_stuck_050 for the stuck-valve fault.
 
 ## Variables (77)
 

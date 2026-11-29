@@ -1,0 +1,5 @@
+limit,n,median,q0.01,q0.99,old limit,healthy beyond old (%),new limit,healthy beyond new (%)
+low_cop,13472,2.41,1.71,3.47,{'low': 2.0},13.87,1.7,0.49
+high_approach,14489,8.04,5.79,12.21,{'high': 9.8},5.77,12.3,0.92
+low_delta_t,13472,6.37,1.31,9.96,{'low': 3.6},14.44,1.3,0.94
+setpoint_dev,37448,0.0,-0.78,0.68,{'abs': 2.0},0.23,1.0,0.94

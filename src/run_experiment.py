@@ -1,0 +1,374 @@
+"""End-to-end experiment: labelled rules -> LLM diagnosis (paper baseline and our
+improvement) -> metrics, plus the threshold baseline on the same rules.
+
+Pipeline
+1. Evaluation set: for each fault file in labels.FAULT_FILES, load the labelled GC-ARM
+   rules (results/labels/<stem>_labels.json; if missing they are labelled here from
+   results/rules/<stem>_gcarm.json). Ambiguous rules (label None) are left out. A fixed
+   random sample of at most `max_rules_per_file` rules is taken per file, keeping at least
+   `min_anomaly_per_file` anomaly rules when the file has them.
+2. Every version ("arm") diagnoses the SAME rules:
+       paper_norag  no knowledge, temperature 0.7, 3 runs         (paper Table 2, without RAG)
+       paper_rag    RAG,          temperature 0.7, 3 runs         (paper Table 2, with RAG)
+       confounder   RAG + confounder evidence, 3 runs             (our improvement, part 1)
+       vote         RAG, majority vote over 5 runs                (our improvement, part 2)
+       full         RAG + confounder evidence + majority vote     (our improvement)
+   The plant's normal operating ranges (config.yaml -> llm.plant_context) are added to the
+   context of every arm, so the comparison stays fair.
+3. Scores (src/evaluate.py): accuracy, FAR, MAR, macro-F1 (mean +/- std over runs),
+   consistency between runs, and binary detection accuracy; the threshold baseline
+   (src/baseline_threshold.py) is scored on the same rules (paper Table 3).
+
+Outputs (results/tables/): llm_<arm>.csv (raw answers), experiment_rules.csv (the
+evaluation set), experiment_summary.csv (one row per arm + threshold baseline).
+
+Run:
+    python -m src.run_experiment --dry-run              # fake LLM, tests the pipeline
+    python -m src.run_experiment --arms paper_norag paper_rag
+    python -m src.run_experiment                        # all arms (cached arms are reused)
+    python -m src.run_experiment --export-handcheck     # 50 rules for the blind hand check
+
+The LLM never sees the fault name, the file, the ground-truth label or the fault-free
+statistics: only the rule, its support / confidence / lift, and the context.
+
+Owner: Omar (team lead)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import random
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from src import discretise as dz
+from src import evaluate as ev
+from src import labels as lb
+
+ROOT = Path(__file__).resolve().parents[1]
+TABLES = ROOT / "results" / "tables"
+
+DEFAULTS = {
+    "max_rules_per_file": 40,     # our choice: 8 files x 40 = 320 rules (paper: 296)
+    "min_anomaly_per_file": 10,   # our choice: keep anomalies represented in every file
+    "seed": 42,
+    "handcheck_size": 50,         # labelling_scheme.md section 5
+}
+
+ARMS = {
+    "paper_norag": {"rag": False, "confounder": False, "vote": False},
+    "paper_rag":   {"rag": True,  "confounder": False, "vote": False},
+    "confounder":  {"rag": True,  "confounder": True,  "vote": False},
+    "vote":        {"rag": True,  "confounder": False, "vote": True},
+    "full":        {"rag": True,  "confounder": True,  "vote": True},
+}
+
+
+# ---------------------------------------------------------------------------
+# Settings and data
+# ---------------------------------------------------------------------------
+
+def load_config() -> dict:
+    return yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
+
+
+def settings(cfg: dict | None = None) -> dict:
+    cfg = cfg or load_config()
+    s = dict(DEFAULTS)
+    s.update(cfg.get("experiment") or {})
+    llm = cfg.get("llm") or {}
+    imp = cfg.get("improvement") or {}
+    s["runs"] = int(llm.get("runs", 3))
+    s["temperature"] = float(llm.get("temperature", 0.7))
+    s["plant_context"] = list(llm.get("plant_context") or [])
+    s["vote_runs"] = int(imp.get("vote_runs", 5))
+    vt = imp.get("vote_temperature")
+    s["vote_temperature"] = s["temperature"] if vt is None else float(vt)
+    s["confounder_vars"] = list(imp.get("confounder_vars") or ["OA_TEMP", "OA_TEMP_WB"])
+    return s
+
+
+def _load_processed(stem: str) -> pd.DataFrame:
+    folder = ROOT / ((load_config().get("data") or {}).get("processed_dir", "data/processed"))
+    for ext, reader in ((".parquet", pd.read_parquet), (".pkl", pd.read_pickle)):
+        p = folder / f"{stem}{ext}"
+        if p.exists():
+            return reader(p)
+    raise FileNotFoundError(f"{stem}.parquet not found in {folder} - run python -m src.preprocess")
+
+
+_TX_CACHE: dict[str, list] = {}
+
+
+def transactions(stem: str, specs: dict) -> list[frozenset]:
+    """Discretised transactions of one processed file (same breakpoints for every file)."""
+    if stem not in _TX_CACHE:
+        df = _load_processed(stem)
+        d = dz.discretise(df[[c for c in specs if c in df.columns]], specs)
+        _TX_CACHE[stem] = [frozenset(t) for t in dz.to_transactions(d)]
+    return _TX_CACHE[stem]
+
+
+def load_specs() -> dict:
+    return json.loads((ROOT / "results" / "breakpoints.json").read_text(encoding="utf-8"))
+
+
+def labelled_rules(fault: str, stem: str, specs: dict) -> list[dict]:
+    """Labelled rules of one fault file; labelled here if Nawaf's output is missing."""
+    path = ROOT / "results" / "labels" / f"{stem}_labels.json"
+    if path.exists():
+        return lb.load_rules(path)
+    rules_path = ROOT / "results" / "rules" / f"{stem}_gcarm.json"
+    if not rules_path.exists():
+        raise FileNotFoundError(f"neither {path.name} nor {rules_path.name} exists - run python -m src.mine")
+    labelled, counts = lb.label_rules(lb.load_rules(rules_path), transactions("ChillerPlant", specs), fault)
+    print(f"  labelled {stem}: {counts}")
+    return labelled
+
+
+def sample_rules(rules: list[dict], n: int, min_anomaly: int, seed: int) -> list[dict]:
+    """Fixed random sample of labelled rules, keeping at least `min_anomaly` anomalies."""
+    rng = random.Random(seed)
+    scored = [r for r in rules if r.get("label") is not None]
+    if len(scored) <= n:
+        return scored
+    anomalies = [r for r in scored if r["label"] != 0]
+    normals = [r for r in scored if r["label"] == 0]
+    k_anom = min(len(anomalies), max(min_anomaly, round(n * len(anomalies) / len(scored))))
+    k_norm = min(len(normals), n - k_anom)
+    return rng.sample(anomalies, k_anom) + rng.sample(normals, k_norm)
+
+
+def evaluation_set(s: dict, specs: dict) -> list[dict]:
+    rows = []
+    for fault, stem in lb.FAULT_FILES.items():
+        rules = sample_rules(labelled_rules(fault, stem, specs), s["max_rules_per_file"],
+                             s["min_anomaly_per_file"], s["seed"])
+        for r in rules:
+            rows.append({**r, "fault": fault, "file": stem})
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Context lines
+# ---------------------------------------------------------------------------
+
+def confounder_line(rule: dict, s: dict, specs: dict) -> str | None:
+    """One line of evidence from the confounder check, computed on the file the rule was
+    mined from (the operator's own data). No line when there is nothing to say."""
+    from src import improvement as im
+    tx = transactions(rule["file"], specs)
+    results = [(v, im.flag_confounded(rule, tx, v)) for v in s["confounder_vars"]]
+    applicable = [(v, r) for v, r in results if r.get("applicable", True)]
+    if not applicable:
+        return None
+    names = {"OA_TEMP": "outdoor dry-bulb temperature", "OA_TEMP_WB": "outdoor wet-bulb temperature"}
+    for v, r in applicable:
+        if r["confounded"]:
+            return (f"Confounder check: within narrow bands of {names.get(v, v)} this rule's lift is "
+                    f"{r['stratified_lift']:.2f} (overall {r['pooled_lift']:.2f}); the association is "
+                    f"likely explained by weather rather than by the plant itself.")
+    held = [(v, r) for v, r in applicable if r["reason"] == "association holds within bins"]
+    if len(held) == len(applicable):
+        lifts = ", ".join(f"{r['stratified_lift']:.2f}" for _, r in held)
+        return (f"Confounder check: the association still holds within narrow bands of outdoor "
+                f"temperature (within-band lift {lifts}), so it is not explained by weather alone.")
+    return None
+
+
+def make_extra_lines(arm: dict, s: dict, specs: dict):
+    def fn(rule):
+        lines = list(s["plant_context"])
+        if arm["confounder"]:
+            line = confounder_line(rule, s, specs)
+            if line:
+                lines.append(line)
+        return lines
+    return fn
+
+
+# ---------------------------------------------------------------------------
+# Running and scoring
+# ---------------------------------------------------------------------------
+
+def _prompt_rules(rules: list[dict]) -> list[dict]:
+    """Only what the LLM may see."""
+    keep = ("antecedent", "consequent", "support", "confidence", "lift")
+    return [{k: r[k] for k in keep if k in r} for r in rules]
+
+
+def run_arm(name: str, rules: list[dict], s: dict, specs: dict, force: bool = False) -> pd.DataFrame:
+    from src import llm_diagnose as llm
+    path = TABLES / f"llm_{name}.csv"
+    if path.exists() and not force:
+        df = pd.read_csv(path)
+        if df["rule_id"].nunique() == len(rules):
+            print(f"  {name}: reusing {path.relative_to(ROOT)}")
+            return df
+    arm = ARMS[name]
+    extra = make_extra_lines(arm, s, specs)
+    full_rules = {i: r for i, r in enumerate(rules)}
+    prompt_rules = _prompt_rules(rules)
+    # extra_lines_fn receives the prompt rule; look the full rule up by position
+    lookup = {id(pr): full_rules[i] for i, pr in enumerate(prompt_rules)}
+    return llm.classify_all(
+        prompt_rules,
+        runs=s["vote_runs"] if arm["vote"] else s["runs"],
+        use_rag=arm["rag"],
+        extra_lines_fn=lambda pr: extra(lookup[id(pr)]),
+        out_name=f"llm_{name}",
+        temperature=s["vote_temperature"] if arm["vote"] else s["temperature"],
+    )
+
+
+def predictions_by_run(df: pd.DataFrame, n_rules: int) -> list[list[int]]:
+    runs = []
+    for _, g in df.sort_values(["run", "rule_id"]).groupby("run"):
+        pred = {int(r.rule_id): ev.to_prediction({"validity": r.validity, "label": r.label}
+                                                 if not bool(r.failed) else None)
+                for r in g.itertuples()}
+        runs.append([pred.get(i, 0) for i in range(n_rules)])
+    return runs
+
+
+def _binary(y_true, y_pred) -> dict:
+    from src.baseline_threshold import detection_metrics
+    return detection_metrics(y_true, y_pred)
+
+
+def score_arm(name: str, df: pd.DataFrame, y_true: list) -> dict:
+    n = len(y_true)
+    runs = predictions_by_run(df, n)
+    failures = int(df["failed"].astype(bool).sum())
+    row = {"arm": name, "rules": n, "answers": len(df), "failed_answers": failures}
+    agreement = ev.run_agreement(runs) if len(runs) > 1 else None
+    if ARMS.get(name, {}).get("vote"):
+        from src import improvement as im
+        voted = im.majority_vote(runs)["label"].tolist()
+        pred = [0 if v is None else int(v) for v in voted]
+        m = ev.paper_metrics(y_true, pred)
+        row.update(accuracy=m["accuracy"], accuracy_std=0.0, far=m["far"], mar=m["mar"],
+                   macro_f1=ev.per_class_report(y_true, pred)["macro_f1"],
+                   detection_accuracy=_binary(y_true, pred)["detection_accuracy"])
+    else:
+        res = ev.evaluate_runs(y_true, runs)
+        sm = res["summary"]
+        row.update(accuracy=sm["accuracy"]["mean"], accuracy_std=sm["accuracy"]["std"],
+                   far=sm["far"]["mean"], mar=sm["mar"]["mean"], macro_f1=sm["macro_f1"]["mean"],
+                   detection_accuracy=float(np.mean([_binary(y_true, p)["detection_accuracy"] for p in runs])))
+    if agreement:
+        row.update(consistency=agreement["all_agree"], fleiss_kappa=agreement["fleiss_kappa"])
+    return row
+
+
+def score_threshold(rules: list[dict], y_true: list) -> dict:
+    from src import baseline_threshold as bt
+    pred = bt.classify_rules(rules)["anomaly"].tolist()
+    m = _binary(y_true, pred)
+    return {"arm": "threshold", "rules": len(rules), "answers": len(rules), "failed_answers": 0,
+            "detection_accuracy": m["detection_accuracy"], "far": m["far"], "mar": m["mar"]}
+
+
+# ---------------------------------------------------------------------------
+# Hand check (labelling_scheme.md section 5)
+# ---------------------------------------------------------------------------
+
+def export_handcheck(s: dict, specs: dict) -> Path:
+    """Blind sheet: rules stratified by automatic status, WITHOUT the labels; the key is saved separately."""
+    rng = random.Random(s["seed"] + 1)
+    pool = {"normal": [], "anomaly": [], "ambiguous": []}
+    for fault, stem in lb.FAULT_FILES.items():
+        for r in labelled_rules(fault, stem, specs):
+            pool[r["status"]].append({**r, "fault": fault, "file": stem})
+    per = s["handcheck_size"] // 3
+    picked = []
+    for status, items in pool.items():
+        picked += rng.sample(items, min(per if status != "anomaly" else s["handcheck_size"] - 2 * per, len(items)))
+    rng.shuffle(picked)
+    sheet = pd.DataFrame([{"id": i, "antecedent": " AND ".join(r["antecedent"]),
+                           "consequent": " AND ".join(r["consequent"]), "support": round(r["support"], 4),
+                           "confidence": round(r["confidence"], 4), "lift": round(r["lift"], 2),
+                           "your_label (0-3)": "", "notes": ""} for i, r in enumerate(picked)])
+    key = pd.DataFrame([{"id": i, "file": r["file"], "fault": r["fault"], "status": r["status"],
+                         "auto_label": r["label"]} for i, r in enumerate(picked)])
+    TABLES.mkdir(parents=True, exist_ok=True)
+    sheet.to_csv(TABLES / "handcheck_sheet.csv", index=False)
+    key.to_csv(TABLES / "handcheck_key.csv", index=False)
+    print(f"saved {len(sheet)} rules to results/tables/handcheck_sheet.csv "
+          f"(key in handcheck_key.csv - do not open it before labelling)")
+    return TABLES / "handcheck_sheet.csv"
+
+
+# ---------------------------------------------------------------------------
+# Dry run: a fake LLM, so the pipeline can be tested without Ollama
+# ---------------------------------------------------------------------------
+
+def _install_fake_llm(seed: int = 0):
+    from src import llm_diagnose as llm
+    from src import rag
+    rng = random.Random(seed)
+
+    def fake(prompt, temperature=None, top_p=None, model=None):
+        label = rng.choice([0, 0, 0, 2, 3])
+        return {"validity": label != 0, "label": label, "reason": "dry run", "failed": rng.random() < 0.02,
+                "error": "", "raw": "", "latency_s": 0.0, "prompt_tokens": 0,
+                "completion_tokens": 0, "total_tokens": 0}
+
+    llm.classify_rule = fake
+    rag.retrieve = lambda text, k=None: []
+    rag.describe_variables = lambda text: []
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--arms", nargs="+", choices=list(ARMS), default=list(ARMS))
+    p.add_argument("--max-rules", type=int, help="override experiment.max_rules_per_file")
+    p.add_argument("--force", action="store_true", help="re-run arms even if their CSV exists")
+    p.add_argument("--dry-run", action="store_true", help="fake LLM answers (tests the pipeline)")
+    p.add_argument("--export-handcheck", action="store_true")
+    args = p.parse_args(argv)
+
+    s, specs = settings(), load_specs()
+    if args.max_rules:
+        s["max_rules_per_file"] = args.max_rules
+    if args.export_handcheck:
+        export_handcheck(s, specs)
+        return
+    if args.dry_run:
+        _install_fake_llm(s["seed"])
+        global TABLES
+        TABLES = TABLES / "dry_run"
+        from src import llm_diagnose as llm
+        llm.RESULTS_DIR = TABLES
+
+    rules = evaluation_set(s, specs)
+    y_true = [r["label"] for r in rules]
+    TABLES.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"rule_id": i, "file": r["file"], "fault": r["fault"], "label": r["label"],
+                   "antecedent": " AND ".join(r["antecedent"]), "consequent": " AND ".join(r["consequent"]),
+                   "support": r["support"], "confidence": r["confidence"], "lift": r["lift"]}
+                  for i, r in enumerate(rules)]).to_csv(TABLES / "experiment_rules.csv", index=False)
+    counts = pd.Series(y_true).value_counts().sort_index().to_dict()
+    print(f"evaluation set: {len(rules)} rules from {len(lb.FAULT_FILES)} files, labels {counts}")
+
+    rows = [score_threshold(rules, y_true)]
+    for name in args.arms:
+        print(f"\narm {name} {ARMS[name]}")
+        df = run_arm(name, rules, s, specs, force=args.force or args.dry_run)
+        rows.append(score_arm(name, df, y_true))
+    summary = pd.DataFrame(rows)
+    summary.to_csv(TABLES / "experiment_summary.csv", index=False)
+    pd.set_option("display.width", 200)
+    print("\n" + summary.round(4).to_string(index=False))
+    print(f"\nsaved {(TABLES / 'experiment_summary.csv').relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()
