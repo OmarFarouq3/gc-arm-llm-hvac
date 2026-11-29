@@ -138,11 +138,38 @@ def affected_set(fault: str, G=None, k: int | None = None) -> set[str]:
 # ---------------------------------------------------------------------------
 # Support / confidence on given transactions
 # ---------------------------------------------------------------------------
+class TransactionIndex:
+    """Fast support counting: one bitmask per item (bit i set = transaction i has the item).
+    Gives exactly the same numbers as looping over the transactions, but a rule costs a
+    few integer ANDs instead of a pass over ~33k rows."""
+
+    def __init__(self, transactions):
+        self.n = 0
+        self.bits: dict[str, int] = {}
+        for i, t in enumerate(transactions):
+            self.n += 1
+            for item in t:
+                self.bits[item] = self.bits.get(item, 0) | (1 << i)
+        self.all = (1 << self.n) - 1
+
+    def count(self, items) -> int:
+        mask = self.all
+        for item in items:
+            mask &= self.bits.get(item, 0)
+            if not mask:
+                return 0
+        return mask.bit_count()
+
+
 def rule_stats(rule: dict, transactions) -> dict:
-    """Support and confidence of `rule` on `transactions` (iterables of items).
-    Confidence is None if the antecedent never occurs."""
+    """Support and confidence of `rule` on `transactions` (iterables of items, or a
+    TransactionIndex). Confidence is None if the antecedent never occurs."""
     ante = frozenset(_items(rule.get("antecedent")))
     both = ante | frozenset(_items(rule.get("consequent")))
+    if isinstance(transactions, TransactionIndex):
+        n, n_ante, n_both = transactions.n, transactions.count(ante), transactions.count(both)
+        return {"support": n_both / n if n else 0.0,
+                "confidence": n_both / n_ante if n_ante else None}
     n = n_ante = n_both = 0
     for t in transactions:
         t = t if isinstance(t, (set, frozenset)) else frozenset(t)
@@ -200,7 +227,8 @@ def label_rules(rules, transactions_0, fault: str, G=None,
     s = settings or load_settings()
     category, _ = FAULTS[fault]
     affected = affected_set(fault, G, s["hops"])
-    t0 = [t if isinstance(t, frozenset) else frozenset(t) for t in transactions_0]
+    t0 = transactions_0 if isinstance(transactions_0, TransactionIndex) \
+        else TransactionIndex(transactions_0)
     labelled = [label_rule(r, t0, affected, category, s) for r in rules]
     counts = {"normal": 0, "anomaly": 0, "ambiguous": 0}
     for r in labelled:
