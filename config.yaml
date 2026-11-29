@@ -86,7 +86,7 @@ baseline:                  # threshold baseline for the paper's Table 3 (src/bas
   limits:                  # units as in the LBNL data (degF); a running unit is flagged when it breaks a limit.
                            # Limits are also bin boundaries in discretise.py: final before mining.
     - {name: low_cop,       pattern: '^CHL_COP_\d$',     low: 1.7}    # default; set with  python -m src.baseline_threshold --calibrate  (<= ~1% of healthy windows)
-    - {name: high_approach, pattern: '^CT_APPROACH_\d$', high: 12.3}    # default; calibrated the same way
+    - {name: high_approach, pattern: '^CT_APPROACH_\d$', high: 12.2}    # default; calibrated the same way
     - {name: low_delta_t,   pattern: '^CHL_DT_\d$',      low: 1.3, min_cool_kw: 50}  # calibrated; only checked while the chiller cools >= 50 kW
-    - {name: setpoint_dev,  pattern: '^CHL_SPT_DEV_\d$', abs: 1.0}    # calibrated; |supply - set-point|
+    - {name: setpoint_dev,  pattern: '^CHL_SPT_DEV_\d$', abs: 1.8}    # calibrated; |supply - set-point|
     
