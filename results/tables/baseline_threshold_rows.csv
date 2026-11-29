@@ -1,0 +1,10 @@
+file,rows,low_cop (%),high_approach (%),low_delta_t (%),setpoint_dev (%),flagged (%),minus fault-free (pp)
+fault-free,35036,0.16,0.37,0.35,2.61,3.38,0.0
+chiller_bias,35036,19.92,0.41,0.07,5.69,22.42,19.04
+coolingtower_bias,35036,0.11,30.52,0.35,2.59,33.28,29.9
+secondary_chilled_water_pressure_bias,35036,0.17,0.37,0.32,2.68,3.43,0.05
+bypass_leakage,35036,0.96,52.11,0.41,46.61,95.56,92.18
+bypass_stuck,35036,0.96,52.11,0.41,46.61,95.56,92.18
+coolingtower_PI,35036,2.63,2.89,0.34,4.4,8.07,4.69
+coolingtower_fouling,35036,0.6,2.98,0.35,2.73,6.36,2.98
+chiller_fouling,35036,18.37,0.37,0.35,13.77,21.12,17.74
