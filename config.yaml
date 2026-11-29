@@ -26,9 +26,9 @@ graph:
 arm:
   min_support: 0.02        # paper: theta_s
   min_confidence: 0.3      # paper: theta_c
-  max_itemset_size: 3     # our choice, to bound runtime
-  near_constant_support_threshold: 0.95  # remove items with support > 95%
-
+  max_itemset_size: 3      # Practical runtime/memory limit; level 3 generated 342,667 unconstrained candidates.
+  near_constant_support_threshold: 0.95  # Identify dropped items on fault-free ChillerPlant and reuse the same list across all datasets.
+  
 llm:
   model: qwen3.5:4b        # local model via Ollama (Member C); LLM_MODEL in .env overrides
   temperature: 0.7         # paper setting (baseline)

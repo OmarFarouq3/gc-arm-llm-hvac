@@ -130,6 +130,7 @@ def test_mine_dataset_uses_and_cleans_temporary_sqlite(tmp_path, monkeypatch):
         config=config,
         graph_pairs=graph_pairs,
         graph_k=2,
+        removed_items={},
         output_dir=output_dir,
     )
 

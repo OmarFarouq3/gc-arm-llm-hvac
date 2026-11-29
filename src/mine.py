@@ -55,17 +55,22 @@ def load_breakpoints():
     return specs
 
 
-def filter_near_constant_items(transactions, threshold):
-    """Remove items whose support is strictly greater than threshold.
+def find_near_constant_items(transactions, threshold):
+    """Identify items whose support is strictly greater than threshold.
 
-    Support is calculated independently for each dataset.
+    This is called once on the fault-free reference dataset. The returned
+    item-to-support mapping is reused unchanged for every dataset.
     """
-    # Copy only the outer container. The transaction sets are read-only here.
-    transactions = list(transactions)
-    n_transactions = len(transactions)
+    threshold = float(threshold)
+    if not 0.0 <= threshold <= 1.0:
+        raise ValueError(
+            f"Near-constant support threshold must be between 0 and 1; "
+            f"received {threshold}."
+        )
 
+    n_transactions = len(transactions)
     if n_transactions == 0:
-        return transactions, {}
+        return {}
 
     counts = Counter(
         item
@@ -73,25 +78,81 @@ def filter_near_constant_items(transactions, threshold):
         for item in transaction
     )
 
-    supports = {
+    return {
         item: count / n_transactions
         for item, count in counts.items()
+        if count / n_transactions > threshold
     }
 
-    removed = {
-        item: support
-        for item, support in supports.items()
-        if support > threshold
-    }
 
-    removed_items = set(removed)
+def apply_item_filter(transactions, removed_items):
+    """Apply the shared dropped-item list without recalculating support.
+
+    ``removed_items`` maps each dropped item to its support in the
+    fault-free reference dataset.
+    """
+    removed_items = dict(removed_items)
+    removed_item_set = set(removed_items)
 
     filtered = [
-        frozenset(transaction - removed_items)
+        frozenset(transaction - removed_item_set)
         for transaction in transactions
     ]
 
-    return filtered, removed
+    return filtered, removed_items
+
+
+def filter_near_constant_items(transactions, threshold):
+    """Backward-compatible helper that identifies and removes items.
+
+    The main mining pipeline identifies the list on ChillerPlant once and
+    calls ``apply_item_filter`` for every dataset.
+    """
+    removed_items = find_near_constant_items(transactions, threshold)
+    return apply_item_filter(transactions, removed_items)
+
+
+def identify_reference_items(parquet_path, specs, threshold):
+    """Identify the shared dropped-item list using fault-free data only."""
+    import gc
+
+    print("\\nIdentifying shared near-constant items")
+    print(f"Reference dataset: {parquet_path.stem}")
+
+    df = pd.read_parquet(parquet_path)
+
+    missing = sorted(set(specs) - set(df.columns))
+    if missing:
+        raise ValueError(
+            f"{parquet_path.stem}: missing {len(missing)} breakpoint "
+            f"variables: {missing}"
+        )
+
+    df = df[list(specs.keys())]
+    df_discrete = discretise(df, specs)
+    transactions = to_transactions(df_discrete)
+
+    if len(transactions) != len(df_discrete):
+        raise ValueError(
+            f"{parquet_path.stem}: reference transaction count does not "
+            "match DataFrame rows."
+        )
+    if not transactions:
+        raise ValueError(
+            f"{parquet_path.stem}: fault-free reference dataset contains no "
+            "transactions."
+        )
+
+    removed_items = find_near_constant_items(transactions, threshold)
+
+    print(f"  Reference transactions: {len(transactions):,}")
+    print(f"  Near-constant threshold: {threshold:.2f}")
+    print(f"  Shared items to remove: {len(removed_items):,}")
+
+    del transactions, df_discrete, df
+    gc.collect()
+
+    return removed_items
 
 
 def iter_serialised_itemsets(itemsets):
@@ -262,6 +323,7 @@ def mine_dataset(
     graph_pairs,
     graph_k,
     output_dir,
+    removed_items,
 ):
     """Discretise and mine one processed HVAC dataset with streamed outputs."""
     import gc
@@ -304,15 +366,15 @@ def mine_dataset(
     print(f"  Transactions: {transaction_count:,}")
     print(f"  Unique items before filtering: {len(items_before):,}")
 
-    # 4. Remove near-constant items using the configured threshold.
+    # 4. Apply the shared dropped-item list identified from ChillerPlant.
     arm_config = config.get("arm", {})
     threshold = float(
         arm_config.get("near_constant_support_threshold", 0.95)
     )
 
-    filtered_transactions, removed_items = filter_near_constant_items(
+    filtered_transactions, shared_removed_items = apply_item_filter(
         transactions,
-        threshold,
+        removed_items,
     )
 
     items_after = {
@@ -322,7 +384,7 @@ def mine_dataset(
     }
 
     print(f"  Near-constant threshold: {threshold:.2f}")
-    print(f"  Removed near-constant items: {len(removed_items)}")
+    print(f"  Removed near-constant items: {len(shared_removed_items)}")
     print(f"  Unique items after filtering: {len(items_after):,}")
 
     # Release the source DataFrames and original transaction list before
@@ -333,7 +395,7 @@ def mine_dataset(
     # 5. Read the unchanged ARM parameters.
     min_support = float(arm_config.get("min_support", 0.02))
     min_confidence = float(arm_config.get("min_confidence", 0.3))
-    max_size = int(arm_config.get("max_itemset_size", 4))
+    max_size = int(arm_config.get("max_itemset_size", 3))
 
     common_metadata = {
         "dataset": stem,
@@ -342,12 +404,13 @@ def mine_dataset(
         "unique_items_before_filtering": len(items_before),
         "unique_items_after_filtering": len(items_after),
         "near_constant_support_threshold": threshold,
+        "near_constant_reference_dataset": "ChillerPlant",
         "removed_near_constant_items": [
             {
                 "item": item,
                 "support": float(support),
             }
-            for item, support in sorted(removed_items.items())
+            for item, support in sorted(shared_removed_items.items())
         ],
         "min_support": min_support,
         "min_confidence": min_confidence,
@@ -461,7 +524,8 @@ def mine_dataset(
             "transactions": transaction_count,
             "items_before_filtering": len(items_before),
             "items_after_filtering": len(items_after),
-            "removed_near_constant_items": len(removed_items),
+            "removed_near_constant_items": len(shared_removed_items),
+            "near_constant_reference_dataset": "ChillerPlant",
             "generated_candidates": gc_totals["generated"],
             "pruned_by_graph": gc_totals["pruned_by_graph"],
             "frequent_candidates": gc_totals["frequent"],
@@ -474,7 +538,8 @@ def mine_dataset(
             "transactions": transaction_count,
             "items_before_filtering": len(items_before),
             "items_after_filtering": len(items_after),
-            "removed_near_constant_items": len(removed_items),
+            "removed_near_constant_items": len(shared_removed_items),
+            "near_constant_reference_dataset": "ChillerPlant",
             "generated_candidates": baseline_totals["generated"],
             "pruned_by_graph": baseline_totals["pruned_by_graph"],
             "frequent_candidates": baseline_totals["frequent"],
@@ -546,6 +611,29 @@ def main():
         )
 
     # ---------------------------------------------------------
+    # Identify near-constant items ONCE using the fault-free dataset.
+    # The same dropped-item list is applied to every selected dataset.
+    # ---------------------------------------------------------
+
+    arm_config = config.get("arm", {})
+    threshold = float(
+        arm_config.get("near_constant_support_threshold", 0.95)
+    )
+
+    reference_path = data_dir / "ChillerPlant.parquet"
+    if not reference_path.exists():
+        raise FileNotFoundError(
+            "Fault-free reference dataset not found. Expected: "
+            f"{reference_path}"
+        )
+
+    shared_removed_items = identify_reference_items(
+        parquet_path=reference_path,
+        specs=specs,
+        threshold=threshold,
+    )
+
+    # ---------------------------------------------------------
     # Build the HVAC graph and allowed variable pairs.
     # ---------------------------------------------------------
 
@@ -560,6 +648,8 @@ def main():
     print(f"Breakpoint variables: {len(specs)}")
     print(f"Graph k: {graph_k}")
     print(f"Allowed graph pairs: {len(graph_pairs)}")
+    print("Near-constant reference: ChillerPlant")
+    print(f"Shared items removed: {len(shared_removed_items):,}")
     print(f"Output directory: {output_dir.relative_to(ROOT)}")
 
     # ---------------------------------------------------------
@@ -576,6 +666,7 @@ def main():
             graph_pairs=graph_pairs,
             graph_k=graph_k,
             output_dir=output_dir,
+            removed_items=shared_removed_items,
         )
 
         summary_rows.extend(rows)
