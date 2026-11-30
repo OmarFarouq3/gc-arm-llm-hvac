@@ -24,3 +24,6 @@ Thumbs.db
 .vscode/
 .idea/
 notebooks/outputs/
+
+# Generated mining results
+results/rules/*.json
