@@ -27,3 +27,12 @@ notebooks/outputs/
 
 # Generated mining results
 results/rules/*.json
+
+# Generated mining artifacts (keep locally, do not commit)
+results/rules/*.sqlite
+results/rules/.*.sqlite
+results/rules/mining_summary.csv
+results/sqlite_test/
+
+# Local source backups
+src/*.backup
