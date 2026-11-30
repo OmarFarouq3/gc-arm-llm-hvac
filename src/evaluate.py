@@ -224,3 +224,129 @@ def format_summary(result):
                      f"(pairwise {100 * a['mean_pairwise']:.2f} %, "
                      f"Fleiss kappa {a['fleiss_kappa']:.3f})")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Significance: is arm B really better than arm A?
+# ---------------------------------------------------------------------------
+# Both arms diagnose the SAME rules, so the tests are paired (rule by rule).
+# Dr. Zaher's condition was "show our results are better": these give the
+# p-value and confidence interval for that claim.
+
+from math import comb
+
+
+def _binom_two_sided(k, n):
+    """Exact two-sided binomial p-value for k successes out of n, p = 0.5."""
+    if n == 0:
+        return 1.0
+    k = min(k, n - k)
+    tail = sum(comb(n, i) for i in range(k + 1)) / 2 ** n
+    return min(1.0, 2 * tail)
+
+
+def mcnemar(y_true, pred_a, pred_b):
+    """Exact McNemar test on per-rule correctness (4-class label).
+
+    Only the rules where the arms DISAGREE on correctness matter:
+      a_only = A right, B wrong
+      b_only = A wrong, B right
+    If B is not really better, these two counts should be about equal.
+
+    Returns dict with the counts, the p-value (two-sided, exact binomial)
+    and which arm won more of the disagreements.
+    """
+    yt, pa = _clean(y_true, pred_a)
+    _, pb = _clean(y_true, pred_b)
+    ra, rb = pa == yt, pb == yt
+    a_only = int(np.sum(ra & ~rb))
+    b_only = int(np.sum(~ra & rb))
+    winner = "B" if b_only > a_only else "A" if a_only > b_only else "tie"
+    return {
+        "n": int(len(yt)),
+        "both_right": int(np.sum(ra & rb)),
+        "both_wrong": int(np.sum(~ra & ~rb)),
+        "a_only": a_only,
+        "b_only": b_only,
+        "p_value": _binom_two_sided(b_only, a_only + b_only),
+        "winner": winner,
+    }
+
+
+def _metric(name, yt, yp):
+    if name == "macro_f1":
+        return per_class_report(list(yt), list(yp))["macro_f1"]
+    return paper_metrics(list(yt), list(yp))[name]
+
+
+def bootstrap_diff(y_true, pred_a, pred_b, metric="accuracy",
+                   n_boot=10000, seed=42, ci=0.95):
+    """Paired bootstrap of metric(B) - metric(A).
+
+    Resamples rules with replacement (the same rules for both arms) and
+    recomputes the metric. Works for accuracy, far, mar and macro_f1.
+    For far and mar LOWER is better, so a negative diff means B is better.
+
+    Returns the observed diff, the confidence interval and the share of
+    resamples where B was not better (a one-sided bootstrap p-value).
+    """
+    yt, pa = _clean(y_true, pred_a)
+    _, pb = _clean(y_true, pred_b)
+    rng = np.random.default_rng(seed)
+    n = len(yt)
+    observed = _metric(metric, yt, pb) - _metric(metric, yt, pa)
+
+    diffs = []
+    for _ in range(n_boot):
+        i = rng.integers(0, n, n)
+        d = _metric(metric, yt[i], pb[i]) - _metric(metric, yt[i], pa[i])
+        if not np.isnan(d):
+            diffs.append(d)
+    diffs = np.array(diffs)
+    if len(diffs) == 0:          # metric undefined (e.g. FAR when an arm never flags)
+        lo = hi = p = float("nan")
+    else:
+        lo, hi = np.percentile(diffs, [100 * (1 - ci) / 2, 100 * (1 + ci) / 2])
+        lower_is_better = metric in ("far", "mar")
+        p = float(np.mean(diffs >= 0 if lower_is_better else diffs <= 0))
+    return {
+        "metric": metric,
+        "diff": float(observed),
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "p_value": p,
+        "n_boot": int(len(diffs)),
+    }
+
+
+def compare_arms(y_true, pred_a, pred_b, name_a="A", name_b="B", n_boot=10000, seed=42):
+    """McNemar on accuracy + bootstrap CIs for accuracy, FAR, MAR, macro-F1.
+
+    pred_a / pred_b: one prediction per rule (for arms with several runs,
+    pass the per-rule majority label, see majority_labels).
+    """
+    out = {"a": name_a, "b": name_b, "mcnemar": mcnemar(y_true, pred_a, pred_b)}
+    for m in ("accuracy", "far", "mar", "macro_f1"):
+        out[m] = bootstrap_diff(y_true, pred_a, pred_b, m, n_boot, seed)
+    return out
+
+
+def majority_labels(predictions_by_run):
+    """Per-rule most common label across runs (ties -> smallest label)."""
+    m = np.array(predictions_by_run, dtype=int)
+    return [int(np.bincount(col, minlength=len(LABELS)).argmax()) for col in m.T]
+
+
+def format_comparison(c):
+    """Short text block for the report / console."""
+    mc = c["mcnemar"]
+    lines = [f"{c['b']} vs {c['a']}  (n = {mc['n']} rules)",
+             f"  McNemar: {c['b']} right only {mc['b_only']}, {c['a']} right only "
+             f"{mc['a_only']}, p = {mc['p_value']:.4f}"]
+    for m, label in (("accuracy", "Accuracy"), ("far", "FAR"),
+                     ("mar", "MAR"), ("macro_f1", "Macro-F1")):
+        b = c[m]
+        lines.append(f"  {label:<9} diff {100 * b['diff']:+6.2f} pp  "
+                     f"95% CI [{100 * b['ci_low']:+.2f}, {100 * b['ci_high']:+.2f}]  "
+                     f"p = {b['p_value']:.4f}")
+    return "\n".join(lines)
