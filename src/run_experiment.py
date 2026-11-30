@@ -20,7 +20,8 @@ Pipeline
    (src/baseline_threshold.py) is scored on the same rules (paper Table 3).
 
 Outputs (results/tables/): llm_<arm>.csv (raw answers), experiment_rules.csv (the
-evaluation set), experiment_summary.csv (one row per arm + threshold baseline).
+evaluation set), experiment_summary.csv (one row per arm + threshold baseline),
+significance.csv (McNemar + bootstrap: paper_rag vs paper_norag, each improvement arm vs paper_rag).
 
 Run:
     python -m src.run_experiment --dry-run              # fake LLM, tests the pipeline
@@ -264,6 +265,50 @@ def score_arm(name: str, df: pd.DataFrame, y_true: list) -> dict:
     return row
 
 
+# ---------------------------------------------------------------------------
+# Significance (is our arm really better than the paper's?)
+# ---------------------------------------------------------------------------
+
+REFERENCE = "paper_rag"   # the paper's method; every improvement arm is compared to it
+
+
+def final_prediction(name: str, df: pd.DataFrame, n_rules: int) -> list[int]:
+    """One label per rule, i.e. what the method would actually report.
+
+    Vote arms: the majority-vote label (that is the method).
+    Other arms: the first run only. Taking a majority of their 3 runs would quietly give
+    the paper's method our voting, and hide exactly the effect we want to measure.
+    """
+    runs = predictions_by_run(df, n_rules)
+    if ARMS.get(name, {}).get("vote"):
+        from src import improvement as im
+        voted = im.majority_vote(runs)["label"].tolist()
+        return [0 if v is None else int(v) for v in voted]
+    return runs[0]
+
+
+def significance_table(preds: dict, y_true: list, seed: int) -> pd.DataFrame:
+    """McNemar + paired bootstrap for: paper_rag vs paper_norag (does RAG help, as in the
+    paper?) and every improvement arm vs paper_rag (Dr. Zaher's "better" condition)."""
+    pairs = []
+    if "paper_norag" in preds and REFERENCE in preds:
+        pairs.append(("paper_norag", REFERENCE))
+    if REFERENCE in preds:
+        pairs += [(REFERENCE, b) for b in preds if b not in (REFERENCE, "paper_norag")]
+    rows = []
+    for a, b in pairs:
+        c = ev.compare_arms(y_true, preds[a], preds[b], a, b, seed=seed)
+        print("\n" + ev.format_comparison(c))
+        mc = c["mcnemar"]
+        row = {"a": a, "b": b, "n": mc["n"], "a_only_right": mc["a_only"],
+               "b_only_right": mc["b_only"], "mcnemar_p": mc["p_value"]}
+        for m in ("accuracy", "far", "mar", "macro_f1"):
+            row.update({f"{m}_diff": c[m]["diff"], f"{m}_ci_low": c[m]["ci_low"],
+                        f"{m}_ci_high": c[m]["ci_high"], f"{m}_p": c[m]["p_value"]})
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def score_threshold(rules: list[dict], y_true: list) -> dict:
     from src import baseline_threshold as bt
     pred = bt.classify_rules(rules)["anomaly"].tolist()
@@ -359,15 +404,22 @@ def main(argv=None):
     print(f"evaluation set: {len(rules)} rules from {len(lb.FAULT_FILES)} files, labels {counts}")
 
     rows = [score_threshold(rules, y_true)]
+    preds = {}
     for name in args.arms:
         print(f"\narm {name} {ARMS[name]}")
         df = run_arm(name, rules, s, specs, force=args.force or args.dry_run)
         rows.append(score_arm(name, df, y_true))
+        preds[name] = final_prediction(name, df, len(rules))
     summary = pd.DataFrame(rows)
     summary.to_csv(TABLES / "experiment_summary.csv", index=False)
     pd.set_option("display.width", 200)
     print("\n" + summary.round(4).to_string(index=False))
     print(f"\nsaved {(TABLES / 'experiment_summary.csv').relative_to(ROOT)}")
+
+    sig = significance_table(preds, y_true, s["seed"])
+    if len(sig):
+        sig.to_csv(TABLES / "significance.csv", index=False)
+        print(f"saved {(TABLES / 'significance.csv').relative_to(ROOT)}")
 
 
 if __name__ == "__main__":
