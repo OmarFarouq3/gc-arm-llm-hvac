@@ -26,7 +26,7 @@ graph:
 arm:
   min_support: 0.02        # paper: theta_s
   min_confidence: 0.3      # paper: theta_c
-  max_itemset_size: 3      # Practical runtime/memory limit; level 3 generated 342,667 unconstrained candidates.
+  max_itemset_size: 3      # Practical runtime/memory limit; level 3 generated 323,005 unconstrained candidates.
   near_constant_support_threshold: 0.95  # Identify dropped items on fault-free ChillerPlant and reuse the same list across all datasets.
   
 llm:
