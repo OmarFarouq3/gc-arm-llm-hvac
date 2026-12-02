@@ -39,9 +39,9 @@ llm:
   plant_context:             # our choice: normal ranges of this plant (fault-free year, 10th-90th percentile); same for every arm
     - "Normal chiller COP in this plant is about 2.5 (typically 2.0-3.1); plant COP including pumps and fans is about 1.1 (typically 0.5-1.4). Textbook values of 4-6 do not apply to this plant."
     - "Normal cooling tower approach is about 8.1 F (typically 7.2-9.4 F); the controller targets wet-bulb + 8 F and keeps tower water above 60 F, so the approach is large in cold weather."
-    - "Normal chilled-water delta T at real load is about 6.2 F (typically 2.1-8.6 F); at very low winter load chiller 1 idles with a delta T near 0, which is normal."
+    - "Normal chilled-water delta T at real load is about 6.2 F (typically 2.1-8.7 F); at very low winter load chiller 1 idles with a delta T near 0, which is normal."
     - "The chilled-water supply set-point is reset between 44 F (hot weather) and 54 F (mild weather) from outdoor dry-bulb temperature."
-    - "Chiller 1 runs almost all year (about 8,200 h); chiller 2 runs only at high summer load (about 1,100 h); chiller 3 almost never runs (about 40 h)."
+    - "Chiller 1 runs almost all year (8,759 of 8,760 h); chiller 2 runs only at high summer load (about 1,100 h); chiller 3 almost never runs (about 40 h)."
     
 rag:
   embedding_model: all-MiniLM-L6-v2
