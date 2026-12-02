@@ -65,7 +65,14 @@ ARMS = {
     "confounder":  {"rag": True,  "confounder": True,  "vote": False},
     "vote":        {"rag": True,  "confounder": False, "vote": True},
     "full":        {"rag": True,  "confounder": True,  "vote": True},
+    # v2 (designed after the development run, see src/analyse_confounder.py): the line
+    # "the association still holds ... not explained by weather alone" made the model flag
+    # 85% of those rules as anomalies. v2 keeps only the "explained by weather" line and
+    # says nothing otherwise. Evaluated on a FRESH rule sample (--seed), not the dev set.
+    "confounder_v2": {"rag": True, "confounder": "confounded_only", "vote": False},
+    "full_v2":       {"rag": True, "confounder": "confounded_only", "vote": True},
 }
+ORIGINAL_ARMS = ["paper_norag", "paper_rag", "confounder", "vote", "full"]
 
 
 # ---------------------------------------------------------------------------
@@ -143,10 +150,28 @@ def sample_rules(rules: list[dict], n: int, min_anomaly: int, seed: int) -> list
     return rng.sample(anomalies, k_anom) + rng.sample(normals, k_norm)
 
 
+def _rule_key(file: str, antecedent, consequent) -> tuple:
+    a = antecedent if isinstance(antecedent, str) else " AND ".join(antecedent)
+    c = consequent if isinstance(consequent, str) else " AND ".join(consequent)
+    return (file, a, c)
+
+
+def dev_rule_keys() -> set:
+    """Rules of the development run (results/tables/experiment_rules.csv)."""
+    path = ROOT / "results" / "tables" / "experiment_rules.csv"
+    if not path.exists():
+        return set()
+    df = pd.read_csv(path)
+    return {_rule_key(r.file, r.antecedent, r.consequent) for r in df.itertuples()}
+
+
 def evaluation_set(s: dict, specs: dict) -> list[dict]:
+    exclude = s.get("exclude_keys") or set()
     rows = []
     for fault, stem in lb.FAULT_FILES.items():
-        rules = sample_rules(labelled_rules(fault, stem, specs), s["max_rules_per_file"],
+        pool = [r for r in labelled_rules(fault, stem, specs)
+                if _rule_key(stem, r["antecedent"], r["consequent"]) not in exclude]
+        rules = sample_rules(pool, s["max_rules_per_file"],
                              s["min_anomaly_per_file"], s["seed"])
         for r in rules:
             rows.append({**r, "fault": fault, "file": stem})
@@ -157,9 +182,13 @@ def evaluation_set(s: dict, specs: dict) -> list[dict]:
 # Context lines
 # ---------------------------------------------------------------------------
 
-def confounder_line(rule: dict, s: dict, specs: dict) -> str | None:
+def confounder_line(rule: dict, s: dict, specs: dict, mode: str = "both") -> str | None:
     """One line of evidence from the confounder check, computed on the file the rule was
-    mined from (the operator's own data). No line when there is nothing to say."""
+    mined from (the operator's own data). No line when there is nothing to say.
+
+    mode "both" (v1): a line for "confounded" AND for "association holds".
+    mode "confounded_only" (v2): a line only when the rule is likely explained by weather.
+    """
     from src import improvement as im
     tx = transactions(rule["file"], specs)
     results = [(v, im.flag_confounded(rule, tx, v)) for v in s["confounder_vars"]]
@@ -172,6 +201,8 @@ def confounder_line(rule: dict, s: dict, specs: dict) -> str | None:
             return (f"Confounder check: within narrow bands of {names.get(v, v)} this rule's lift is "
                     f"{r['stratified_lift']:.2f} (overall {r['pooled_lift']:.2f}); the association is "
                     f"likely explained by weather rather than by the plant itself.")
+    if mode == "confounded_only":
+        return None
     held = [(v, r) for v, r in applicable if r["reason"] == "association holds within bins"]
     if len(held) == len(applicable):
         lifts = ", ".join(f"{r['stratified_lift']:.2f}" for _, r in held)
@@ -184,7 +215,8 @@ def make_extra_lines(arm: dict, s: dict, specs: dict):
     def fn(rule):
         lines = list(s["plant_context"])
         if arm["confounder"]:
-            line = confounder_line(rule, s, specs)
+            mode = "confounded_only" if arm["confounder"] == "confounded_only" else "both"
+            line = confounder_line(rule, s, specs, mode)
             if line:
                 lines.append(line)
         return lines
@@ -388,7 +420,9 @@ def _install_fake_llm(seed: int = 0):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    p.add_argument("--arms", nargs="+", choices=list(ARMS), default=list(ARMS))
+    p.add_argument("--arms", nargs="+", choices=list(ARMS), default=ORIGINAL_ARMS)
+    p.add_argument("--seed", type=int, help="fresh test sample: new seed, development rules excluded, "
+                                            "outputs in results/tables/test_seed<N>/")
     p.add_argument("--max-rules", type=int, help="override experiment.max_rules_per_file")
     p.add_argument("--force", action="store_true", help="re-run arms even if their CSV exists")
     p.add_argument("--dry-run", action="store_true", help="fake LLM answers (tests the pipeline)")
@@ -398,12 +432,22 @@ def main(argv=None):
     s, specs = settings(), load_specs()
     if args.max_rules:
         s["max_rules_per_file"] = args.max_rules
+    global TABLES
+    if args.seed is not None:
+        s["exclude_keys"] = dev_rule_keys()
+        if not s["exclude_keys"]:
+            raise SystemExit("results/tables/experiment_rules.csv not found: run the development set first")
+        s["seed"] = args.seed
+        TABLES = TABLES / f"test_seed{args.seed}"
+        from src import llm_diagnose as llm
+        llm.RESULTS_DIR = TABLES
+        print(f"FRESH TEST SAMPLE: seed {args.seed}, {len(s['exclude_keys'])} development rules excluded, "
+              f"outputs in {TABLES.relative_to(ROOT)}")
     if args.export_handcheck:
         export_handcheck(s, specs)
         return
     if args.dry_run:
         _install_fake_llm(s["seed"])
-        global TABLES
         TABLES = TABLES / "dry_run"
         from src import llm_diagnose as llm
         llm.RESULTS_DIR = TABLES
