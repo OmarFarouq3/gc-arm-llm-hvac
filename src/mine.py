@@ -5,10 +5,12 @@ Usage:
     python -m src.mine
     python -m src.mine --datasets ChillerPlant ChillerPlant_coolingtower_fouling_065
     python -m src.mine --all
+    python -m src.mine --datasets ChillerPlant_bypass_stuck_050 --gcarm-only
 """
 
 import argparse
 import csv
+import gc
 import json
 import os
 import tempfile
@@ -62,6 +64,7 @@ def find_near_constant_items(transactions, threshold):
     item-to-support mapping is reused unchanged for every dataset.
     """
     threshold = float(threshold)
+
     if not 0.0 <= threshold <= 1.0:
         raise ValueError(
             f"Near-constant support threshold must be between 0 and 1; "
@@ -69,6 +72,7 @@ def find_near_constant_items(transactions, threshold):
         )
 
     n_transactions = len(transactions)
+
     if n_transactions == 0:
         return {}
 
@@ -114,14 +118,13 @@ def filter_near_constant_items(transactions, threshold):
 
 def identify_reference_items(parquet_path, specs, threshold):
     """Identify the shared dropped-item list using fault-free data only."""
-    import gc
-
-    print("\\nIdentifying shared near-constant items")
+    print("\nIdentifying shared near-constant items")
     print(f"Reference dataset: {parquet_path.stem}")
 
     df = pd.read_parquet(parquet_path)
 
     missing = sorted(set(specs) - set(df.columns))
+
     if missing:
         raise ValueError(
             f"{parquet_path.stem}: missing {len(missing)} breakpoint "
@@ -137,6 +140,7 @@ def identify_reference_items(parquet_path, specs, threshold):
             f"{parquet_path.stem}: reference transaction count does not "
             "match DataFrame rows."
         )
+
     if not transactions:
         raise ValueError(
             f"{parquet_path.stem}: fault-free reference dataset contains no "
@@ -177,7 +181,7 @@ def iter_serialised_rules(rules):
 
 
 def serialise_candidate_stats(stats):
-    """Convert the small per-level candidate statistics into JSON records."""
+    """Convert per-level candidate statistics into JSON records."""
     return {
         str(level): {
             "generated": int(values.get("generated", 0)),
@@ -207,64 +211,79 @@ def candidate_totals(stats):
 
 
 def _write_json_array(file, records):
-    """Write an iterable as a JSON array and return the number of records.
-
-    Records are written one at a time. This avoids constructing a second
-    list containing all itemsets or all association rules.
-    """
+    """Write an iterable as a JSON array and return the record count."""
     file.write("[")
     count = 0
 
     for record in records:
         file.write("\n    " if count == 0 else ",\n    ")
+
         json.dump(
             record,
             file,
             ensure_ascii=False,
             separators=(",", ":"),
         )
+
         count += 1
 
     if count:
         file.write("\n  ")
 
     file.write("]")
+
     return count
 
 
 def save_results(path, metadata, itemsets, rules, candidate_stats):
     """Stream results to a temporary JSON file, then atomically replace it.
 
-    Itemsets and rules are written one record at a time. The function returns
-    their counts so callers do not need to retain or materialise rule lists.
+    Itemsets and rules are written one record at a time. This avoids
+    constructing a second list containing all itemsets or rules.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
+
     temporary_path = path.with_name(path.name + ".tmp")
 
     try:
-        with temporary_path.open("w", encoding="utf-8", newline="\n") as file:
+        with temporary_path.open(
+            "w",
+            encoding="utf-8",
+            newline="\n",
+        ) as file:
+
             file.write("{\n  \"metadata\": ")
-            json.dump(metadata, file, indent=2, ensure_ascii=False)
+
+            json.dump(
+                metadata,
+                file,
+                indent=2,
+                ensure_ascii=False,
+            )
 
             file.write(",\n  \"itemsets\": ")
+
             itemset_count = _write_json_array(
                 file,
                 iter_serialised_itemsets(itemsets),
             )
 
             file.write(",\n  \"rules\": ")
+
             rule_count = _write_json_array(
                 file,
                 iter_serialised_rules(rules),
             )
 
             file.write(",\n  \"candidate_stats\": ")
+
             json.dump(
                 serialise_candidate_stats(candidate_stats),
                 file,
                 indent=2,
                 ensure_ascii=False,
             )
+
             file.write("\n}\n")
 
         # Keep an existing completed result if writing the new one failed.
@@ -275,25 +294,32 @@ def save_results(path, metadata, itemsets, rules, candidate_stats):
             temporary_path.unlink()
         except FileNotFoundError:
             pass
+
         raise
 
     print(
         f"  Saved: {path.relative_to(ROOT)} "
         f"({itemset_count:,} itemsets, {rule_count:,} rules)"
     )
-    return {"itemsets": itemset_count, "rules": rule_count}
 
+    return {
+        "itemsets": itemset_count,
+        "rules": rule_count,
+    }
 
 
 def _create_temporary_itemset_db(output_dir, dataset_stem, method):
     """Create a unique temporary SQLite path inside the results directory."""
     output_dir.mkdir(parents=True, exist_ok=True)
+
     descriptor, name = tempfile.mkstemp(
         prefix=f".{dataset_stem}_{method}_",
         suffix=".sqlite",
         dir=output_dir,
     )
+
     os.close(descriptor)
+
     return Path(name)
 
 
@@ -301,6 +327,7 @@ def _remove_temporary_itemset_db(database_path):
     """Remove a temporary SQLite database and any SQLite sidecar files."""
     for suffix in ("", "-wal", "-shm", "-journal"):
         path = Path(str(database_path) + suffix)
+
         try:
             path.unlink()
         except FileNotFoundError:
@@ -311,10 +338,13 @@ def _close_itemset_store(itemsets, database_path):
     """Close a disk-backed itemset store and remove its temporary files."""
     try:
         close = getattr(itemsets, "close", None)
+
         if callable(close):
             close()
+
     finally:
         _remove_temporary_itemset_db(database_path)
+
 
 def mine_dataset(
     parquet_path,
@@ -324,39 +354,55 @@ def mine_dataset(
     graph_k,
     output_dir,
     removed_items,
+    gcarm_only=False,
 ):
-    """Discretise and mine one processed HVAC dataset with streamed outputs."""
-    import gc
+    """Discretise and mine one processed HVAC dataset.
 
+    By default, both GC-ARM and unconstrained ARM are executed.
+    When ``gcarm_only=True``, only GC-ARM is executed.
+    """
     stem = parquet_path.stem
 
     print(f"\n{'=' * 65}")
     print(f"Dataset: {stem}")
     print(f"{'=' * 65}")
 
+    # ---------------------------------------------------------
     # 1. Load the processed Parquet file.
+    # ---------------------------------------------------------
+
     df = pd.read_parquet(parquet_path)
+
     print(f"  Loaded rows: {len(df):,}")
     print(f"  Available columns: {len(df.columns)}")
 
     missing = sorted(set(specs) - set(df.columns))
+
     if missing:
         raise ValueError(
             f"{stem}: missing {len(missing)} breakpoint variables: {missing}"
         )
 
+    # ---------------------------------------------------------
     # 2. Discretise using the shared breakpoints.
+    # ---------------------------------------------------------
+
     df = df[list(specs.keys())]
     df_discrete = discretise(df, specs)
 
+    # ---------------------------------------------------------
     # 3. Convert rows into transactions.
+    # ---------------------------------------------------------
+
     transactions = to_transactions(df_discrete)
+
     if len(transactions) != len(df_discrete):
         raise ValueError(
             f"{stem}: transaction count does not match DataFrame rows."
         )
 
     transaction_count = len(transactions)
+
     items_before = {
         item
         for transaction in transactions
@@ -366,8 +412,12 @@ def mine_dataset(
     print(f"  Transactions: {transaction_count:,}")
     print(f"  Unique items before filtering: {len(items_before):,}")
 
-    # 4. Apply the shared dropped-item list identified from ChillerPlant.
+    # ---------------------------------------------------------
+    # 4. Apply the shared dropped-item list.
+    # ---------------------------------------------------------
+
     arm_config = config.get("arm", {})
+
     threshold = float(
         arm_config.get("near_constant_support_threshold", 0.95)
     )
@@ -387,12 +437,14 @@ def mine_dataset(
     print(f"  Removed near-constant items: {len(shared_removed_items)}")
     print(f"  Unique items after filtering: {len(items_after):,}")
 
-    # Release the source DataFrames and original transaction list before
-    # Apriori builds its vertical index.
+    # Release source DataFrames and original transactions.
     del transactions, df_discrete, df
     gc.collect()
 
+    # ---------------------------------------------------------
     # 5. Read the unchanged ARM parameters.
+    # ---------------------------------------------------------
+
     min_support = float(arm_config.get("min_support", 0.02))
     min_confidence = float(arm_config.get("min_confidence", 0.3))
     max_size = int(arm_config.get("max_itemset_size", 3))
@@ -418,11 +470,20 @@ def mine_dataset(
         "breakpoints_file": "results/breakpoints.json",
     }
 
-    # 6. Run GC-ARM with disk-backed frequent-itemset storage.
+    # ---------------------------------------------------------
+    # 6. Run GC-ARM.
+    # ---------------------------------------------------------
+
     print("\n  Running GC-ARM (SQLite itemset storage)...")
 
-    gc_db_path = _create_temporary_itemset_db(output_dir, stem, "gcarm")
+    gc_db_path = _create_temporary_itemset_db(
+        output_dir,
+        stem,
+        "gcarm",
+    )
+
     gc_itemsets = None
+
     try:
         gc_itemsets, gc_stats = apriori(
             transactions=filtered_transactions,
@@ -445,6 +506,7 @@ def mine_dataset(
         }
 
         gc_path = output_dir / f"{stem}_gcarm.json"
+
         gc_saved_counts = save_results(
             gc_path,
             gc_metadata,
@@ -452,21 +514,67 @@ def mine_dataset(
             iter_rules(gc_itemsets, min_confidence),
             gc_stats,
         )
+
         gc_rule_count = gc_saved_counts["rules"]
+
     finally:
         _close_itemset_store(gc_itemsets, gc_db_path)
 
-    # The GC-ARM database is now closed and deleted before starting baseline.
+    # The GC-ARM database is now closed and deleted.
     del gc_itemsets, gc_stats
     gc.collect()
 
-    # 7. Run unconstrained Apriori with the same disk-backed storage strategy.
-    print("\n  Running unconstrained baseline (SQLite itemset storage)...")
+    # Prepare the GC-ARM summary row.
+    gcarm_summary = {
+        "dataset": stem,
+        "method": "gcarm",
+        "transactions": transaction_count,
+        "items_before_filtering": len(items_before),
+        "items_after_filtering": len(items_after),
+        "removed_near_constant_items": len(shared_removed_items),
+        "near_constant_reference_dataset": "ChillerPlant",
+        "generated_candidates": gc_totals["generated"],
+        "pruned_by_graph": gc_totals["pruned_by_graph"],
+        "frequent_candidates": gc_totals["frequent"],
+        "frequent_itemsets": gc_itemset_count,
+        "association_rules": gc_rule_count,
+    }
+
+    # ---------------------------------------------------------
+    # GC-ARM-only mode.
+    # ---------------------------------------------------------
+
+    if gcarm_only:
+        del filtered_transactions
+        gc.collect()
+
+        print("\n  Results:")
+        print(
+            f"    GC-ARM: {gc_itemset_count:,} itemsets, "
+            f"{gc_rule_count:,} rules"
+        )
+
+        print("    Unconstrained: skipped")
+
+        return [gcarm_summary]
+
+    # ---------------------------------------------------------
+    # 7. Run unconstrained Apriori.
+    # ---------------------------------------------------------
+
+    print(
+        "\n  Running unconstrained baseline "
+        "(SQLite itemset storage)..."
+    )
 
     baseline_db_path = _create_temporary_itemset_db(
-        output_dir, stem, "unconstrained"
+        output_dir,
+        stem,
+        "unconstrained",
     )
+
     baseline = None
+
     try:
         baseline = unconstrained_baseline(
             transactions=filtered_transactions,
@@ -479,7 +587,10 @@ def mine_dataset(
         )
 
         baseline_itemset_count = len(baseline["itemsets"])
-        baseline_totals = candidate_totals(baseline["candidate_stats"])
+
+        baseline_totals = candidate_totals(
+            baseline["candidate_stats"]
+        )
 
         baseline_metadata = {
             **common_metadata,
@@ -488,6 +599,7 @@ def mine_dataset(
         }
 
         baseline_path = output_dir / f"{stem}_unconstrained.json"
+
         baseline_saved_counts = save_results(
             baseline_path,
             baseline_metadata,
@@ -495,17 +607,38 @@ def mine_dataset(
             baseline["rules"],
             baseline["candidate_stats"],
         )
+
         baseline_rule_count = baseline_saved_counts["rules"]
+
     finally:
         if baseline is not None:
-            _close_itemset_store(baseline["itemsets"], baseline_db_path)
+            _close_itemset_store(
+                baseline["itemsets"],
+                baseline_db_path,
+            )
         else:
             _remove_temporary_itemset_db(baseline_db_path)
 
-    # Drop the baseline object and filtered transactions after saving.
+    # Release baseline and transaction memory.
     del baseline
     del filtered_transactions
     gc.collect()
+
+    # Prepare the unconstrained summary row.
+    baseline_summary = {
+        "dataset": stem,
+        "method": "unconstrained",
+        "transactions": transaction_count,
+        "items_before_filtering": len(items_before),
+        "items_after_filtering": len(items_after),
+        "removed_near_constant_items": len(shared_removed_items),
+        "near_constant_reference_dataset": "ChillerPlant",
+        "generated_candidates": baseline_totals["generated"],
+        "pruned_by_graph": baseline_totals["pruned_by_graph"],
+        "frequent_candidates": baseline_totals["frequent"],
+        "frequent_itemsets": baseline_itemset_count,
+        "association_rules": baseline_rule_count,
+    }
 
     print("\n  Results:")
     print(
@@ -517,36 +650,26 @@ def mine_dataset(
         f"{baseline_rule_count:,} rules"
     )
 
-    return [
-        {
-            "dataset": stem,
-            "method": "gcarm",
-            "transactions": transaction_count,
-            "items_before_filtering": len(items_before),
-            "items_after_filtering": len(items_after),
-            "removed_near_constant_items": len(shared_removed_items),
-            "near_constant_reference_dataset": "ChillerPlant",
-            "generated_candidates": gc_totals["generated"],
-            "pruned_by_graph": gc_totals["pruned_by_graph"],
-            "frequent_candidates": gc_totals["frequent"],
-            "frequent_itemsets": gc_itemset_count,
-            "association_rules": gc_rule_count,
-        },
-        {
-            "dataset": stem,
-            "method": "unconstrained",
-            "transactions": transaction_count,
-            "items_before_filtering": len(items_before),
-            "items_after_filtering": len(items_after),
-            "removed_near_constant_items": len(shared_removed_items),
-            "near_constant_reference_dataset": "ChillerPlant",
-            "generated_candidates": baseline_totals["generated"],
-            "pruned_by_graph": baseline_totals["pruned_by_graph"],
-            "frequent_candidates": baseline_totals["frequent"],
-            "frequent_itemsets": baseline_itemset_count,
-            "association_rules": baseline_rule_count,
-        },
-    ]
+    return [gcarm_summary, baseline_summary]
+
+
+def merge_summary_rows(existing_rows, new_rows):
+    """Merge summary rows using dataset and method as their unique key.
+
+    Existing rows are retained. A new result replaces an older row with
+    the same dataset and method.
+    """
+    merged = {}
+
+    for row in existing_rows:
+        key = (row["dataset"], row["method"])
+        merged[key] = row
+
+    for row in new_rows:
+        key = (row["dataset"], row["method"])
+        merged[key] = row
+
+    return list(merged.values())
 
 
 def main():
@@ -564,6 +687,12 @@ def main():
         "--all",
         action="store_true",
         help="Run mining on every processed Parquet dataset.",
+    )
+
+    parser.add_argument(
+        "--gcarm-only",
+        action="store_true",
+        help="Run GC-ARM only; skip unconstrained baseline.",
     )
 
     args = parser.parse_args()
@@ -586,12 +715,15 @@ def main():
     output_dir = ROOT / "results" / "rules"
     output_dir.mkdir(parents=True, exist_ok=True)
 
+    # ---------------------------------------------------------
+    # Select datasets.
+    # ---------------------------------------------------------
+
     if args.all:
         parquet_files = sorted(data_dir.glob("*.parquet"))
 
     else:
         dataset_names = args.datasets or DEFAULT_DATASETS
-
         parquet_files = []
 
         for name in dataset_names:
@@ -616,11 +748,13 @@ def main():
     # ---------------------------------------------------------
 
     arm_config = config.get("arm", {})
+
     threshold = float(
         arm_config.get("near_constant_support_threshold", 0.95)
     )
 
     reference_path = data_dir / "ChillerPlant.parquet"
+
     if not reference_path.exists():
         raise FileNotFoundError(
             "Fault-free reference dataset not found. Expected: "
@@ -642,7 +776,7 @@ def main():
     graph = build_hvac_graph()
     graph_pairs = allowed_pairs(graph, graph_k)
 
-    print("HVAC ASSOCIATION RULE MINING")
+    print("\nHVAC ASSOCIATION RULE MINING")
     print("----------------------------")
     print(f"Datasets: {len(parquet_files)}")
     print(f"Breakpoint variables: {len(specs)}")
@@ -652,11 +786,16 @@ def main():
     print(f"Shared items removed: {len(shared_removed_items):,}")
     print(f"Output directory: {output_dir.relative_to(ROOT)}")
 
+    if args.gcarm_only:
+        print("Mining mode: GC-ARM only")
+    else:
+        print("Mining mode: GC-ARM + unconstrained")
+
     # ---------------------------------------------------------
     # Mine each selected dataset.
     # ---------------------------------------------------------
 
-    summary_rows = []
+    new_summary_rows = []
 
     for parquet_path in parquet_files:
         rows = mine_dataset(
@@ -667,30 +806,65 @@ def main():
             graph_k=graph_k,
             output_dir=output_dir,
             removed_items=shared_removed_items,
+            gcarm_only=args.gcarm_only,
         )
 
-        summary_rows.extend(rows)
+        new_summary_rows.extend(rows)
+
+    # ---------------------------------------------------------
+    # Merge summaries in GC-ARM-only mode.
+    #
+    # This preserves previous results for other datasets and methods.
+    # Normal mode retains the original behaviour and creates a fresh
+    # summary for the selected datasets.
+    # ---------------------------------------------------------
+
+    summary_json = output_dir / "mining_summary.json"
+    summary_csv = output_dir / "mining_summary.csv"
+
+    if args.gcarm_only and summary_json.exists():
+        with summary_json.open("r", encoding="utf-8") as file:
+            existing_summary_rows = json.load(file)
+
+        if not isinstance(existing_summary_rows, list):
+            raise ValueError(
+                "Existing mining_summary.json must contain a list."
+            )
+
+        summary_rows = merge_summary_rows(
+            existing_summary_rows,
+            new_summary_rows,
+        )
+
+    else:
+        summary_rows = new_summary_rows
+
+    if not summary_rows:
+        raise ValueError("No mining summary rows were generated.")
 
     # ---------------------------------------------------------
     # Save the experiment summaries.
     # ---------------------------------------------------------
 
-    summary_json = output_dir / "mining_summary.json"
-
     with summary_json.open("w", encoding="utf-8") as file:
-        json.dump(summary_rows, file, indent=2, ensure_ascii=False)
-
-    summary_csv = output_dir / "mining_summary.csv"
+        json.dump(
+            summary_rows,
+            file,
+            indent=2,
+            ensure_ascii=False,
+        )
 
     with summary_csv.open(
         "w",
         newline="",
         encoding="utf-8",
     ) as file:
+
         writer = csv.DictWriter(
             file,
             fieldnames=list(summary_rows[0].keys()),
         )
+
         writer.writeheader()
         writer.writerows(summary_rows)
 
@@ -699,6 +873,7 @@ def main():
     print(f"{'=' * 65}")
     print(f"Summary JSON: {summary_json.relative_to(ROOT)}")
     print(f"Summary CSV:  {summary_csv.relative_to(ROOT)}")
+    print(f"Summary rows: {len(summary_rows)}")
 
 
 if __name__ == "__main__":
