@@ -2,8 +2,17 @@
 
 Used to explain variable codes in a rule (one line per code; unit number suffix _1.._3 is dropped).
 This file is not part of the retrieval index; see src/rag.py.
+Units as logged: temperatures degF, flows GPM, power kW, CWL_SEC_LOAD W, differential pressure inH2O,
+control signals / speeds / valve position fractions 0-1, status 0 = off / 1 = on.
 
 - CHL_POW: chiller electrical power (kW)
+- CHL_DT: chilled-water temperature difference across a chiller, return minus supply (degF; only while the chiller runs; this plant at real load: typically 2.1-8.7, median 6.2)
+- CHL_COOL: cooling output of a chiller = chilled-water flow x delta T (kW; 0 when the chiller is off)
+- CHL_COP: chiller efficiency = cooling output / chiller electrical power (only at real load; this plant: typically 2.0-3.1, median 2.5; higher is better)
+- CHL_CDDT: condenser-water temperature rise through a chiller, condenser leaving minus entering (degF; only while the chiller runs; this plant: typically 2.0-8.5, median 6.0)
+- CT_APPROACH: cooling-tower approach = tower leaving water temperature minus outdoor wet-bulb (degF; only while the tower fan runs; this plant: typically 7.2-9.4, median 8.1; higher means the tower cools worse)
+- PLANT_POW: total plant electrical power = chillers + cooling-tower fans + condenser, primary and secondary pumps (kW)
+- PLANT_COP: plant efficiency = building cooling load / total plant power (only at real load; this plant: typically 0.5-1.4, median 1.1; higher is better)
 - CHL_SW_TEMP: chilled water leaving (supply) temperature of a chiller (degF)
 - CHL_RW_TEMP: chilled water entering (return) temperature of a chiller (degF)
 - CHL_CW_FLOW: chilled water flow through a chiller (GPM)

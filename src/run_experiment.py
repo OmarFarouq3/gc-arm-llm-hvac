@@ -15,13 +15,23 @@ Pipeline
        full         RAG + confounder evidence + majority vote     (our improvement)
    The plant's normal operating ranges (config.yaml -> llm.plant_context) are added to the
    context of every arm, so the comparison stays fair.
-3. Scores (src/evaluate.py): accuracy, FAR, MAR, macro-F1 (mean +/- std over runs),
-   consistency between runs, and binary detection accuracy; the threshold baseline
-   (src/baseline_threshold.py) is scored on the same rules (paper Table 3).
+3. Scores (src/evaluate.py): accuracy, FAR, MAR, macro-F1, consistency between runs,
+   and binary detection accuracy; the threshold baseline (src/baseline_threshold.py) is
+   scored on the same rules (paper Table 3).
+   Two estimators, on purpose: a NON-vote arm is scored as the MEAN over its runs (the
+   paper reports mean +/- std over 3 runs); a VOTE arm is scored on its ONE majority-vote
+   prediction, because the vote is the method. The significance tests use the same
+   convention (all runs of a non-vote arm, the single vote prediction of a vote arm).
+4. Cache safety: every llm_<arm>.csv stores a fingerprint (llm_diagnose.prompt_fingerprint)
+   of all prompts the arm sends (rule set, retrieved knowledge, glossary, plant context,
+   confounder lines, instructions) plus model, temperature, top_p and runs. A cached table
+   is reused only when its fingerprint matches; otherwise the run stops BEFORE any LLM
+   call and asks for --force (re-run) instead of silently scoring stale answers.
 
 Outputs (results/tables/): llm_<arm>.csv (raw answers), experiment_rules.csv (the
 evaluation set), experiment_summary.csv (one row per arm + threshold baseline),
-significance.csv (McNemar + bootstrap: paper_rag vs paper_norag, each improvement arm vs paper_rag).
+significance.csv (paired bootstrap on all runs + run-level McNemar: paper_rag vs paper_norag,
+each improvement arm vs paper_rag with Holm correction).
 
 Run:
     python -m src.run_experiment --dry-run              # fake LLM, tests the pipeline
@@ -233,27 +243,68 @@ def _prompt_rules(rules: list[dict]) -> list[dict]:
     return [{k: r[k] for k in keep if k in r} for r in rules]
 
 
-def run_arm(name: str, rules: list[dict], s: dict, specs: dict, force: bool = False) -> pd.DataFrame:
+def plan_arm(name: str, rules: list[dict], s: dict, specs: dict) -> dict:
+    """Build the arm's prompts (retrieval included, no LLM call) and their fingerprint.
+
+    Returns {"name", "prompt_rules", "prompts", "runs", "temperature", "fingerprint",
+    "path", "status"} with status
+      "cached"  llm_<arm>.csv exists and was made from exactly these prompts/settings
+      "new"     no table yet
+      "stale"   a table exists but its fingerprint differs (or it has none: made before
+                fingerprinting); it must not be scored against the current rules.
+    """
     from src import llm_diagnose as llm
-    path = TABLES / f"llm_{name}.csv"
-    if path.exists() and not force:
-        df = pd.read_csv(path)
-        if df["rule_id"].nunique() == len(rules):
-            print(f"  {name}: reusing {path.relative_to(ROOT)}")
-            return df
     arm = ARMS[name]
     extra = make_extra_lines(arm, s, specs)
-    full_rules = {i: r for i, r in enumerate(rules)}
     prompt_rules = _prompt_rules(rules)
     # extra_lines_fn receives the prompt rule; look the full rule up by position
-    lookup = {id(pr): full_rules[i] for i, pr in enumerate(prompt_rules)}
+    lookup = {id(pr): rules[i] for i, pr in enumerate(prompt_rules)}
+    prompts = llm.build_prompts(prompt_rules, arm["rag"], lambda pr: extra(lookup[id(pr)]))
+    runs = s["vote_runs"] if arm["vote"] else s["runs"]
+    temperature = s["vote_temperature"] if arm["vote"] else s["temperature"]
+    fp = llm.prompt_fingerprint(prompts, runs, temperature, keys=[r.get("file") for r in rules])
+    path = TABLES / f"llm_{name}.csv"
+    status = "new"
+    if path.exists():
+        cached = pd.read_csv(path, usecols=lambda c: c in ("fingerprint", "rule_id"))
+        stored = set(cached["fingerprint"].dropna().astype(str)) if "fingerprint" in cached else set()
+        status = "cached" if stored == {fp} else "stale"
+    return {"name": name, "prompt_rules": prompt_rules, "prompts": prompts, "runs": runs,
+            "temperature": temperature, "fingerprint": fp, "path": path, "status": status}
+
+
+def _rel(path: Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
+def stale_message(plans: list[dict]) -> str:
+    lines = ["These cached LLM tables were NOT made from the current rules / prompts / settings:"]
+    for p in plans:
+        lines.append(f"  {_rel(p['path'])}  (current fingerprint {p['fingerprint']})")
+    lines.append("Scoring them would mix old answers with the current evaluation set. Re-run these "
+                 "arms with --force (this calls the LLM), or move the files away to keep them.")
+    return "\n".join(lines)
+
+
+def run_arm(plan: dict, force: bool = False) -> pd.DataFrame:
+    """Reuse the cached table if its fingerprint matches, else call the LLM (see plan_arm)."""
+    from src import llm_diagnose as llm
+    if plan["status"] == "cached" and not force:
+        print(f"  {plan['name']}: reusing {_rel(plan['path'])} "
+              f"(fingerprint {plan['fingerprint']})")
+        return pd.read_csv(plan["path"])
+    if plan["status"] == "stale" and not force:
+        raise SystemExit(stale_message([plan]))
     return llm.classify_all(
-        prompt_rules,
-        runs=s["vote_runs"] if arm["vote"] else s["runs"],
-        use_rag=arm["rag"],
-        extra_lines_fn=lambda pr: extra(lookup[id(pr)]),
-        out_name=f"llm_{name}",
-        temperature=s["vote_temperature"] if arm["vote"] else s["temperature"],
+        plan["prompt_rules"],
+        runs=plan["runs"],
+        out_name=f"llm_{plan['name']}",
+        temperature=plan["temperature"],
+        prompts=plan["prompts"],
+        fingerprint=plan["fingerprint"],
     )
 
 
@@ -273,6 +324,9 @@ def _binary(y_true, y_pred) -> dict:
 
 
 def score_arm(name: str, df: pd.DataFrame, y_true: list) -> dict:
+    """One summary row. Vote arms: metrics of the ONE majority-vote prediction
+    (accuracy_std = 0). Other arms: MEAN (and std) of the metrics over their runs.
+    consistency / fleiss_kappa always use the individual runs."""
     n = len(y_true)
     runs = predictions_by_run(df, n)
     failures = int(df["failed"].astype(bool).sum())
@@ -304,41 +358,65 @@ def score_arm(name: str, df: pd.DataFrame, y_true: list) -> dict:
 REFERENCE = "paper_rag"   # the paper's method; every improvement arm is compared to it
 
 
-def final_prediction(name: str, df: pd.DataFrame, n_rules: int) -> list[int]:
-    """One label per rule, i.e. what the method would actually report.
+def prediction_runs(name: str, df: pd.DataFrame, n_rules: int) -> list[list[int]]:
+    """The predictions an arm is judged on, as a list of runs.
 
-    Vote arms: the majority-vote label (that is the method).
-    Other arms: the first run only. Taking a majority of their 3 runs would quietly give
-    the paper's method our voting, and hide exactly the effect we want to measure.
+    Vote arms: ONE run, the majority-vote label (that is the method).
+    Other arms: ALL their runs; tests then use the mean over runs, the same estimator as
+    the summary table. (Until Dec 2026 only run 1 was used; with ~58% run-to-run
+    agreement the result depended on which run happened to be first. Taking a majority
+    of the 3 runs instead would quietly give the paper's method our voting.)
     """
     runs = predictions_by_run(df, n_rules)
     if ARMS.get(name, {}).get("vote"):
         from src import improvement as im
         voted = im.majority_vote(runs)["label"].tolist()
-        return [0 if v is None else int(v) for v in voted]
-    return runs[0]
+        return [[0 if v is None else int(v) for v in voted]]
+    return runs
 
 
-def significance_table(preds: dict, y_true: list, seed: int) -> pd.DataFrame:
-    """McNemar + paired bootstrap for: paper_rag vs paper_norag (does RAG help, as in the
-    paper?) and every improvement arm vs paper_rag (Dr. Zaher's "better" condition)."""
+METRICS = ("accuracy", "far", "mar", "macro_f1")
+
+
+def significance_table(runs_by_arm: dict, y_true: list, seed: int, n_boot: int = 10000) -> pd.DataFrame:
+    """Paired tests for: paper_rag vs paper_norag (does RAG help, as in the paper?) and
+    every improvement arm vs paper_rag (Dr. Zaher's "better" condition).
+
+    runs_by_arm: {arm: prediction_runs(...)}.
+    Primary test: paired bootstrap over rules using all runs (evaluate.bootstrap_diff_runs),
+    one-sided p per metric. Secondary: exact McNemar per run pairing (mcnemar_p_runs).
+    Holm correction (columns *_p_holm) over the family "improvement arms vs paper_rag",
+    separately per metric; paper_rag vs paper_norag is a different question (the paper's
+    RAG claim) and is not part of that family (its *_p_holm equals its *_p).
+    """
     pairs = []
-    if "paper_norag" in preds and REFERENCE in preds:
+    if "paper_norag" in runs_by_arm and REFERENCE in runs_by_arm:
         pairs.append(("paper_norag", REFERENCE))
-    if REFERENCE in preds:
-        pairs += [(REFERENCE, b) for b in preds if b not in (REFERENCE, "paper_norag")]
+    if REFERENCE in runs_by_arm:
+        pairs += [(REFERENCE, b) for b in runs_by_arm if b not in (REFERENCE, "paper_norag")]
     rows = []
     for a, b in pairs:
-        c = ev.compare_arms(y_true, preds[a], preds[b], a, b, seed=seed)
+        c = ev.compare_arms_runs(y_true, runs_by_arm[a], runs_by_arm[b], a, b, n_boot=n_boot, seed=seed)
         print("\n" + ev.format_comparison(c))
         mc = c["mcnemar"]
-        row = {"a": a, "b": b, "n": mc["n"], "a_only_right": mc["a_only"],
-               "b_only_right": mc["b_only"], "mcnemar_p": mc["p_value"]}
-        for m in ("accuracy", "far", "mar", "macro_f1"):
+        row = {"a": a, "b": b, "n": mc["n"], "runs_a": c["runs_a"], "runs_b": c["runs_b"],
+               "a_only_right": mc["a_only"], "b_only_right": mc["b_only"],
+               "mcnemar_p_runs": ";".join(f"{p:.4g}" for p in mc["p_values"]),
+               "mcnemar_p_median": mc["p_median"]}
+        for m in METRICS:
             row.update({f"{m}_diff": c[m]["diff"], f"{m}_ci_low": c[m]["ci_low"],
                         f"{m}_ci_high": c[m]["ci_high"], f"{m}_p": c[m]["p_value"]})
         rows.append(row)
-    return pd.DataFrame(rows)
+    sig = pd.DataFrame(rows)
+    if not len(sig):
+        return sig
+    family = (sig["a"] == REFERENCE).to_numpy()
+    for m in METRICS:
+        adj = sig[f"{m}_p"].astype(float).to_numpy().copy()
+        if family.any():
+            adj[family] = ev.holm(sig.loc[family, f"{m}_p"].astype(float).tolist())
+        sig[f"{m}_p_holm"] = adj
+    return sig
 
 
 def score_threshold(rules: list[dict], y_true: list) -> dict:
@@ -462,20 +540,31 @@ def main(argv=None):
     counts = pd.Series(y_true).value_counts().sort_index().to_dict()
     print(f"evaluation set: {len(rules)} rules from {len(lb.FAULT_FILES)} files, labels {counts}")
 
+    # Build every arm's prompts and check the caches BEFORE any LLM call, so a stale
+    # table is reported at once and not after an hour of running the other arms.
+    force = args.force or args.dry_run
+    plans = {}
+    for name in args.arms:
+        plans[name] = plan_arm(name, rules, s, specs)
+        print(f"  {name}: {plans[name]['status']} (fingerprint {plans[name]['fingerprint']})")
+    stale = [p for p in plans.values() if p["status"] == "stale"]
+    if stale and not force:
+        raise SystemExit(stale_message(stale))
+
     rows = [score_threshold(rules, y_true)]
-    preds = {}
+    runs_by_arm = {}
     for name in args.arms:
         print(f"\narm {name} {ARMS[name]}")
-        df = run_arm(name, rules, s, specs, force=args.force or args.dry_run)
+        df = run_arm(plans[name], force=force)
         rows.append(score_arm(name, df, y_true))
-        preds[name] = final_prediction(name, df, len(rules))
+        runs_by_arm[name] = prediction_runs(name, df, len(rules))
     summary = pd.DataFrame(rows)
     summary.to_csv(TABLES / "experiment_summary.csv", index=False)
     pd.set_option("display.width", 200)
     print("\n" + summary.round(4).to_string(index=False))
     print(f"\nsaved {(TABLES / 'experiment_summary.csv').relative_to(ROOT)}")
 
-    sig = significance_table(preds, y_true, s["seed"])
+    sig = significance_table(runs_by_arm, y_true, s["seed"])
     if len(sig):
         sig.to_csv(TABLES / "significance.csv", index=False)
         print(f"saved {(TABLES / 'significance.csv').relative_to(ROOT)}")
