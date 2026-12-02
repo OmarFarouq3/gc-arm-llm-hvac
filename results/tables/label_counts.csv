@@ -1,0 +1,10 @@
+file,fault,category,rules,normal,anomaly,ambiguous,note,% ambiguous
+ChillerPlant_chiller_bias_2,chiller_bias,2,10341,5038,1588,3715,,35.9
+ChillerPlant_coolingtower_bias_2,coolingtower_bias,2,10916,7703,1507,1706,,15.6
+ChillerPlant_secondary_chilled_water_pressure_bias_020,secondary_chilled_water_pressure_bias,2,10906,8744,73,2089,,19.2
+ChillerPlant_bypass_leakage_075,bypass_leakage,2,5715,1516,1660,2539,,44.4
+ChillerPlant_bypass_stuck_050,bypass_stuck,2,7610,2131,2212,3267,,42.9
+ChillerPlant_coolingtower_PI,coolingtower_PI,2,10931,7815,695,2421,,22.1
+ChillerPlant_coolingtower_fouling_065,coolingtower_fouling,3,10899,8866,797,1236,,11.3
+ChillerPlant_chiller_fouling_065,chiller_fouling,3,11154,5266,2445,3443,,30.9
+TOTAL,,,78472,47079,10977,20416,,26.0
