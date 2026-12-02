@@ -46,11 +46,35 @@ SETTINGS = {
 NO_THINKING = {"reasoning_effort": "none"}
 
 LABELS = {
-    0: "0 Invalid rules",
+    0: "0 Normal operation",
     1: "1 Design anomaly",
     2: "2 Operational anomaly",
     3: "3 Performance degradation",
 }
+
+# Short definitions, given in the [User] block of EVERY prompt (all arms, with and without
+# RAG). The paper's prompt lists only the label names; a 4B model cannot guess what we
+# mean by them, and with top-k retrieval the definitions were never retrieved.
+# Label 0 was "Invalid rules" in the paper. Our ground-truth label 0 is a rule whose
+# behaviour did not change with the fault, i.e. normal operation, so it is named that way.
+# Label 3 is defined against this plant's normal range, not "over time": a single static
+# rule cannot show a trend.
+CATEGORY_DEFINITIONS = {
+    0: "the association is explained by the control sequence, the weather or the load "
+       "(e.g. set-point reset with outdoor temperature, power falling with load, equipment "
+       "status following staging), or is trivial; it shows no fault",
+    1: "a mismatch built into the system: oversized or undersized equipment, unsuitable "
+       "design set-points, or a layout that cannot meet design conditions",
+    2: "wrong operation or control: sensor bias or offset, wrong set-points, stuck or "
+       "leaking valves, poorly tuned controllers, pumps or fans running more than the load "
+       "requires, low delta T from excessive flow",
+    3: "efficiency or approach worse than this plant's normal range at comparable load or "
+       "weather: low COP, high cooling-tower or condenser approach, or more power for the "
+       "same cooling (e.g. fouled heat exchangers or tower fill)",
+}
+
+# Older answers (and the paper) use "Invalid rules" for label 0; accepted when parsing.
+_LABEL_ALIASES = {"invalid": 0, "normal": 0}
 
 SYSTEM_PROMPT = ("You are an expert in the HVAC field and now need to evaluate the "
                  "validity and category of the mined association rules.")
@@ -105,16 +129,18 @@ def build_prompt(rule_text, context, extra_lines=None):
     lines = _context_lines(context) + list(extra_lines or [])
     context_block = "\n".join(f"- {line}" for line in lines) if lines else "None"
     labels = ", ".join(f'"{v}"' for v in LABELS.values())
+    definitions = "\n".join(f"- {LABELS[k]}: {d}" for k, d in CATEGORY_DEFINITIONS.items())
     user = (
         f"[Rule]\n{rule_text}\n\n"
         f"[Context]\n{context_block}\n\n"
-        "[User]\nPlease reply in JSON with three fields: "
+        f"[User]\nCategories:\n{definitions}\n"
+        "Please reply in JSON with three fields: "
         '1. "validity": true or false; '
         f'2. "label": one of {{{labels}}}; '
         f'3. "reason": concise (<={SETTINGS["max_reason_words"]} words) explanation. '
         # Added after the first test: the model read "validity" as "the rule is true".
-        "validity is true only if the rule indicates an anomaly (labels 1-3); "
-        "for label 0 it is false."
+        "validity is true only if the rule indicates an anomaly (label 1, 2 or 3); "
+        "for label 0 (normal operation) it is false."
     )
     return [{"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": user}]
@@ -162,6 +188,9 @@ def _parse_label(value):
         return int(m.group(1))
     for k, name in LABELS.items():
         if name[2:].lower().rstrip("s") in s.lower():
+            return k
+    for word, k in _LABEL_ALIASES.items():
+        if word in s.lower():
             return k
     raise ValueError(f"bad label: {value!r}")
 
@@ -217,8 +246,53 @@ def classify_rule(prompt, temperature=None, top_p=None, model=None):
 # Many rules
 # ---------------------------------------------------------------------------
 
+def build_prompts(rules, use_rag=True, extra_lines_fn=None):
+    """Prompt for every rule, exactly as classify_all sends it.
+
+    Returns a list of (prompt, sources) pairs; `sources` names the retrieved chunks
+    ("file#id; ..."), empty without RAG. Retrieval is deterministic, so building the
+    prompts first lets run_experiment fingerprint them before any LLM call.
+    """
+    if use_rag:
+        from src import rag
+    out = []
+    for rule in rules:
+        rule_text = rule_to_text(rule)
+        if use_rag:
+            chunks = rag.retrieve(rule_text)
+            context = rag.describe_variables(rule_text) + [c["text"] for c in chunks]
+            sources = "; ".join(f"{c['source']}#{c['id']}" for c in chunks)
+        else:
+            context, sources = [], ""
+        extra = extra_lines_fn(rule) if extra_lines_fn else None
+        out.append((build_prompt(rule_text, context, extra), sources))
+    return out
+
+
+def prompt_fingerprint(prompts, runs, temperature=None, top_p=None, model=None, keys=None):
+    """Short hash of everything that decides the LLM's answers for one arm.
+
+    Covers every prompt (rule text, retrieved knowledge, glossary lines, extra context,
+    instructions), the rule identities `keys` (e.g. file names, so the same rule text
+    from another file counts as different), the model, temperature, top_p and the number
+    of runs. `prompts` is the output of build_prompts() or a plain list of prompts.
+    """
+    import hashlib
+    msgs = [p[0] if isinstance(p, tuple) else p for p in prompts]
+    payload = {
+        "prompts": msgs,
+        "keys": list(keys) if keys is not None else None,
+        "model": model or SETTINGS["model"],
+        "temperature": SETTINGS["temperature"] if temperature is None else temperature,
+        "top_p": SETTINGS["top_p"] if top_p is None else top_p,
+        "runs": runs,
+    }
+    blob = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
 def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=None,
-                 temperature=None, top_p=None, verbose=True):
+                 temperature=None, top_p=None, verbose=True, prompts=None, fingerprint=None):
     """Classify every rule `runs` times; one DataFrame row per (rule, run).
 
     use_rag=True:   context = variable definitions from the glossary + top-k chunks
@@ -228,27 +302,24 @@ def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=N
                     (Member D's hook, e.g. confounder evidence).
     The table is saved to results/tables/<out_name>.csv
     (default "llm_rag" or "llm_norag"). Returns the DataFrame.
+    prompts:     optional output of build_prompts() for these rules (use_rag and
+                 extra_lines_fn are then not used again).
+    fingerprint: optional prompt_fingerprint(); stored in every row (column
+                 "fingerprint") so a cached table can be checked before it is reused.
     """
     import pandas as pd
     from tqdm.auto import tqdm
 
     runs = runs or SETTINGS["runs"]
-    if use_rag:
-        from src import rag
+    # Retrieval is deterministic, so it is done once per rule, not per run.
+    if prompts is None:
+        prompts = build_prompts(rules, use_rag, extra_lines_fn)
+    if len(prompts) != len(rules):
+        raise ValueError(f"{len(prompts)} prompts for {len(rules)} rules")
 
     rows = []
     for rule_id, rule in enumerate(tqdm(rules, disable=not verbose, desc="rules")):
-        rule_text = rule_to_text(rule)
-        # Retrieval is deterministic, so it is done once per rule, not per run.
-        if use_rag:
-            chunks = rag.retrieve(rule_text)
-            context = rag.describe_variables(rule_text) + [c["text"] for c in chunks]
-            sources = "; ".join(f"{c['source']}#{c['id']}" for c in chunks)
-        else:
-            context, sources = [], ""
-        extra = extra_lines_fn(rule) if extra_lines_fn else None
-        prompt = build_prompt(rule_text, context, extra)
-
+        prompt, sources = prompts[rule_id]
         for run in range(1, runs + 1):
             result = classify_rule(prompt, temperature, top_p)
             rows.append({
@@ -261,6 +332,7 @@ def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=N
                 "model": SETTINGS["model"],
                 "temperature": SETTINGS["temperature"] if temperature is None else temperature,
                 "top_p": SETTINGS["top_p"] if top_p is None else top_p,
+                "fingerprint": fingerprint,
                 **result,
             })
 
@@ -269,6 +341,7 @@ def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=N
     path = RESULTS_DIR / f"{out_name or ('llm_rag' if use_rag else 'llm_norag')}.csv"
     df.to_csv(path, index=False)
     if verbose:
-        print(f"saved {len(df)} rows to {path.relative_to(ROOT)}  "
+        shown = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
+        print(f"saved {len(df)} rows to {shown}  "
               f"(failed: {int(df['failed'].sum())})")
     return df

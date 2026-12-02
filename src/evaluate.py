@@ -20,7 +20,7 @@ from itertools import combinations
 import numpy as np
 
 LABELS = (0, 1, 2, 3)
-NAMES = {0: "normal/invalid", 1: "design", 2: "operational", 3: "degradation"}
+NAMES = {0: "normal", 1: "design", 2: "operational", 3: "degradation"}
 
 
 # ---------------------------------------------------------------------------
@@ -273,33 +273,79 @@ def mcnemar(y_true, pred_a, pred_b):
     }
 
 
-def _metric(name, yt, yp):
+def fast_metric(name, yt, yp):
+    """accuracy / far / mar / macro_f1 for clean int arrays (labels 0-3), computed from a
+    bincount confusion matrix. Same numbers as paper_metrics / per_class_report (tested),
+    but fast enough for 10,000 bootstrap resamples x several runs."""
+    cm = np.bincount(yt * 4 + yp, minlength=16).reshape(4, 4)
+    n = cm.sum()
+    if name == "accuracy":
+        return np.trace(cm) / n if n else float("nan")
+    tp = cm[1:, 1:].sum()            # true anomaly, predicted any anomaly
+    fp = cm[0, 1:].sum()
+    fn = cm[1:, 0].sum()
+    if name == "far":
+        return fp / (tp + fp) if tp + fp else float("nan")
+    if name == "mar":
+        return fn / (tp + fn) if tp + fn else float("nan")
     if name == "macro_f1":
-        return per_class_report(list(yt), list(yp))["macro_f1"]
-    return paper_metrics(list(yt), list(yp))[name]
+        f1s = []
+        for i in range(4):
+            support = cm[i, :].sum()
+            if not support:
+                continue                 # class absent from the ground truth: not averaged
+            col = cm[:, i].sum()
+            tpi = cm[i, i]
+            if not col or not tpi:
+                f1s.append(0.0)
+            else:
+                prec, rec = tpi / col, tpi / support
+                f1s.append(2 * prec * rec / (prec + rec))
+        return float(np.mean(f1s)) if f1s else float("nan")
+    raise ValueError(f"unknown metric {name}")
 
 
-def bootstrap_diff(y_true, pred_a, pred_b, metric="accuracy",
-                   n_boot=10000, seed=42, ci=0.95):
-    """Paired bootstrap of metric(B) - metric(A).
+def _metric(name, yt, yp):
+    return fast_metric(name, np.asarray(yt, dtype=int), np.asarray(yp, dtype=int))
 
-    Resamples rules with replacement (the same rules for both arms) and
-    recomputes the metric. Works for accuracy, far, mar and macro_f1.
-    For far and mar LOWER is better, so a negative diff means B is better.
 
-    Returns the observed diff, the confidence interval and the share of
-    resamples where B was not better (a one-sided bootstrap p-value).
+def _mean_over_runs(name, yt, runs, idx=None):
+    """Mean of the metric over runs (runs: 2-D int array runs x rules); NaN runs ignored."""
+    vals = [fast_metric(name, yt if idx is None else yt[idx], r if idx is None else r[idx])
+            for r in runs]
+    vals = [v for v in vals if not np.isnan(v)]
+    return float(np.mean(vals)) if vals else float("nan")
+
+
+def _clean_runs(y_true, runs):
+    runs = [list(r) for r in runs]
+    if not runs:
+        raise ValueError("need at least one run")
+    cleaned = [_clean(y_true, r) for r in runs]
+    return cleaned[0][0], np.array([c[1] for c in cleaned], dtype=int)
+
+
+def bootstrap_diff_runs(y_true, runs_a, runs_b, metric="accuracy",
+                        n_boot=10000, seed=42, ci=0.95):
+    """Paired bootstrap of metric(B) - metric(A), using ALL runs of each arm.
+
+    runs_a / runs_b: list of runs, each one prediction per rule (same rule order).
+    An arm's metric is the mean over its runs (as in the summary table), so an arm with
+    3 runs is not judged on one lucky or unlucky run. A vote arm passes one run: its
+    majority prediction. Each resample draws rules with replacement (the same rules for
+    both arms and all runs). For far and mar LOWER is better, so a negative diff means
+    B is better. p_value = share of resamples where B was not better (one-sided).
     """
-    yt, pa = _clean(y_true, pred_a)
-    _, pb = _clean(y_true, pred_b)
+    yt, ra = _clean_runs(y_true, runs_a)
+    _, rb = _clean_runs(y_true, runs_b)
     rng = np.random.default_rng(seed)
     n = len(yt)
-    observed = _metric(metric, yt, pb) - _metric(metric, yt, pa)
+    observed = _mean_over_runs(metric, yt, rb) - _mean_over_runs(metric, yt, ra)
 
     diffs = []
     for _ in range(n_boot):
         i = rng.integers(0, n, n)
-        d = _metric(metric, yt[i], pb[i]) - _metric(metric, yt[i], pa[i])
+        d = _mean_over_runs(metric, yt, rb, i) - _mean_over_runs(metric, yt, ra, i)
         if not np.isnan(d):
             diffs.append(d)
     diffs = np.array(diffs)
@@ -316,19 +362,76 @@ def bootstrap_diff(y_true, pred_a, pred_b, metric="accuracy",
         "ci_high": float(hi),
         "p_value": p,
         "n_boot": int(len(diffs)),
+        "runs_a": int(len(ra)),
+        "runs_b": int(len(rb)),
     }
 
 
-def compare_arms(y_true, pred_a, pred_b, name_a="A", name_b="B", n_boot=10000, seed=42):
-    """McNemar on accuracy + bootstrap CIs for accuracy, FAR, MAR, macro-F1.
+def bootstrap_diff(y_true, pred_a, pred_b, metric="accuracy",
+                   n_boot=10000, seed=42, ci=0.95):
+    """Paired bootstrap of metric(B) - metric(A) for ONE prediction per arm
+    (bootstrap_diff_runs with a single run each)."""
+    return bootstrap_diff_runs(y_true, [pred_a], [pred_b], metric, n_boot, seed, ci)
 
-    pred_a / pred_b: one prediction per rule (for arms with several runs,
-    pass the per-rule majority label, see majority_labels).
+
+def compare_arms_runs(y_true, runs_a, runs_b, name_a="A", name_b="B", n_boot=10000, seed=42):
+    """Arm B vs arm A using all runs.
+
+    Primary: paired bootstrap (bootstrap_diff_runs) for accuracy, FAR, MAR, macro-F1,
+    each arm's metric = mean over its runs.
+    Secondary: exact McNemar on per-rule correctness, once per run pairing (run i of A
+    with run i of B; an arm with one prediction, e.g. a vote arm, is paired with every
+    run of the other). "mcnemar" holds the counts and p-value of each pairing, plus
+    "p_values" (list) and "p_median".
+    """
+    runs_a, runs_b = [list(r) for r in runs_a], [list(r) for r in runs_b]
+    k = max(len(runs_a), len(runs_b))
+    pairs = [mcnemar(y_true, runs_a[i % len(runs_a)], runs_b[i % len(runs_b)]) for i in range(k)]
+    p_values = [m["p_value"] for m in pairs]
+    mc = {
+        "n": pairs[0]["n"],
+        "pairs": pairs,
+        "p_values": p_values,
+        "p_median": float(np.median(p_values)),
+        "a_only": float(np.mean([m["a_only"] for m in pairs])),
+        "b_only": float(np.mean([m["b_only"] for m in pairs])),
+        # p of the first pairing; kept so code that reads c["mcnemar"]["p_value"] still works
+        "p_value": p_values[0],
+    }
+    out = {"a": name_a, "b": name_b, "runs_a": len(runs_a), "runs_b": len(runs_b), "mcnemar": mc}
+    for m in ("accuracy", "far", "mar", "macro_f1"):
+        out[m] = bootstrap_diff_runs(y_true, runs_a, runs_b, m, n_boot, seed)
+    return out
+
+
+def compare_arms(y_true, pred_a, pred_b, name_a="A", name_b="B", n_boot=10000, seed=42):
+    """McNemar on accuracy + bootstrap CIs for accuracy, FAR, MAR, macro-F1,
+    for ONE prediction per arm. For arms with several runs use compare_arms_runs.
     """
     out = {"a": name_a, "b": name_b, "mcnemar": mcnemar(y_true, pred_a, pred_b)}
     for m in ("accuracy", "far", "mar", "macro_f1"):
         out[m] = bootstrap_diff(y_true, pred_a, pred_b, m, n_boot, seed)
     return out
+
+
+def holm(p_values):
+    """Holm-Bonferroni adjusted p-values (same order as the input).
+
+    Controls the family-wise error rate when several arms are compared with the same
+    reference. NaN p-values are left as NaN and do not count towards the family size.
+    """
+    p = np.asarray(p_values, dtype=float)
+    out = np.full(len(p), np.nan)
+    ok = np.where(~np.isnan(p))[0]
+    m = len(ok)
+    if m == 0:
+        return out.tolist()
+    order = ok[np.argsort(p[ok], kind="stable")]
+    running = 0.0
+    for rank, i in enumerate(order):
+        running = max(running, min(1.0, (m - rank) * p[i]))
+        out[i] = running
+    return out.tolist()
 
 
 def majority_labels(predictions_by_run):
@@ -340,9 +443,15 @@ def majority_labels(predictions_by_run):
 def format_comparison(c):
     """Short text block for the report / console."""
     mc = c["mcnemar"]
-    lines = [f"{c['b']} vs {c['a']}  (n = {mc['n']} rules)",
-             f"  McNemar: {c['b']} right only {mc['b_only']}, {c['a']} right only "
-             f"{mc['a_only']}, p = {mc['p_value']:.4f}"]
+    runs = f", runs {c['runs_a']} vs {c['runs_b']}" if "runs_a" in c else ""
+    lines = [f"{c['b']} vs {c['a']}  (n = {mc['n']} rules{runs})"]
+    if "p_values" in mc:
+        lines.append(f"  McNemar per run (secondary): {c['b']} right only {mc['b_only']:.1f}, "
+                     f"{c['a']} right only {mc['a_only']:.1f} (mean), p = "
+                     + ", ".join(f"{p:.4f}" for p in mc["p_values"]))
+    else:
+        lines.append(f"  McNemar: {c['b']} right only {mc['b_only']}, {c['a']} right only "
+                     f"{mc['a_only']}, p = {mc['p_value']:.4f}")
     for m, label in (("accuracy", "Accuracy"), ("far", "FAR"),
                      ("mar", "MAR"), ("macro_f1", "Macro-F1")):
         b = c[m]

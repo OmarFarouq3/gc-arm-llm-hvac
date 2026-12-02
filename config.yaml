@@ -36,16 +36,20 @@ llm:
   runs: 3                  # paper: 3 runs per model
   max_reason_words: 60     # paper: reason <= 60 words
 
-  plant_context:             # our choice: normal ranges of this plant (fault-free year, 10th-90th percentile); same for every arm
-    - "Normal chiller COP in this plant is about 2.5 (typically 2.0-3.1); plant COP including pumps and fans is about 1.1 (typically 0.5-1.4). Textbook values of 4-6 do not apply to this plant."
-    - "Normal cooling tower approach is about 8.1 F (typically 7.2-9.4 F); the controller targets wet-bulb + 8 F and keeps tower water above 60 F, so the approach is large in cold weather."
+  plant_context:             # our choice: plant layout + normal ranges of this plant (fault-free year, 10th-90th percentile); same for every arm
+    - "Plant layout: three identical chillers, each with its own constant-speed primary chilled-water pump and condenser water pump; the primary loops feed a secondary chilled-water loop with two variable-speed pumps through a bypass (decoupler) line; the condenser water goes to three cooling towers, and a three-way valve (TWV_CTRL) can send part of it around the towers. Equipment runs in sets: chiller i starts with cooling tower i and its pumps; the suffix _1, _2, _3 of a variable is the set number."
+    - "Normal chiller COP in this plant is about 2.5 (typically 2.0-3.1); plant COP including pumps and fans is about 1.1 (typically 0.5-1.4). Textbook values (chiller COP 5-7, plant COP 3-5) do not apply to this plant."
+    - "Normal cooling tower approach is about 8.1 F (typically 7.2-9.4 F); the controller targets wet-bulb + 8 F but never sets the tower water set-point below 60 F, so the approach is large in cold weather."
     - "Normal chilled-water delta T at real load is about 6.2 F (typically 2.1-8.7 F); at very low winter load chiller 1 idles with a delta T near 0, which is normal."
     - "The chilled-water supply set-point is reset between 44 F (hot weather) and 54 F (mild weather) from outdoor dry-bulb temperature."
     - "Chiller 1 runs almost all year (8,759 of 8,760 h); chiller 2 runs only at high summer load (about 1,100 h); chiller 3 almost never runs (about 40 h)."
     
 rag:
   embedding_model: all-MiniLM-L6-v2
-  top_k: 5
+  top_k: 5                 # paper: top-k retrieval
+  # Not indexed: information that is already in every prompt (src/rag.py docstring).
+  # glossary.md -> one line per rule variable; 01_plant_design.md -> llm.plant_context (layout line).
+  exclude_from_index: [glossary.md, 01_plant_design.md]
 
 labelling:                 # ground-truth scheme (report/labelling_scheme.md)
   new_support: 0.02        # paper theta_s: below this support in the fault-free file a rule counts as new
@@ -54,7 +58,7 @@ labelling:                 # ground-truth scheme (report/labelling_scheme.md)
   hops: 2                  # affected set = fault roots + nodes within 2 hops (same k as mining)
 
 labels:
-  0: invalid / normal
+  0: normal operation (explained by control, weather or load)
   1: design anomaly
   2: operational anomaly
   3: performance degradation

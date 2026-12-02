@@ -28,9 +28,10 @@ building (one AHU per floor). Weather: TMY data for Chicago, IL.
 - Chiller staging: number of chillers from the thermal load (state machine, 30-min wait).
 - Secondary pump staging: state machine, 30-min wait. Pump speed keeps the secondary loop pressure
   difference at its set-point (35 psi in the text; logged in inH2O).
-- Chilled-water supply set-point is **reset from outdoor dry-bulb temperature**: 42-52 degF as outdoor
+- Chilled-water supply set-point is **reset from outdoor dry-bulb temperature**: 42-52 degF (documented; the data show 44-54 degF, see below) as outdoor
   temperature moves between 60 and 80 degF (updated hourly).
-- Condenser water set-point = **outdoor wet-bulb + 8 degF approach**, minimum 34 degF; tower fan speed
+- Condenser water set-point = **outdoor wet-bulb + 8 degF approach**, minimum 34 degF documented (in the data the
+  set-point never goes below 60 degF; it sits at 60 degF about half the year); tower fan speed
   tracks it. Tower leaving water is kept above 60 degF.
 - Three-way valve keeps condenser water leaving the loop above 60 degF.
 

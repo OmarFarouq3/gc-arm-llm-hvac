@@ -9,12 +9,34 @@ How it works
 2. build_index() turns every chunk into a vector with a sentence-transformers model
    and puts the vectors into a FAISS index (cosine similarity). The index is cached
    in .cache/rag/ and only rebuilt when the documents or the model change.
-3. retrieve() embeds the rule text and returns the k most similar chunks.
+3. retrieve() embeds a query built from the rule (see below) and returns the k most
+   similar chunks (k = rag.top_k in config.yaml, the paper's top-k mechanism).
 
 The glossary (knowledge_base/glossary.md) is NOT indexed. Rule items use codes like
-"CT_SW_TEMP_1=high" that an embedding model does not understand, so describe_variables()
-looks the codes up in the glossary instead; its output is used (a) to expand the
-retrieval query and (b) as variable definitions in the LLM context.
+"CT_SW_TEMP_1=[60,62.1)" that an embedding model does not understand, so
+describe_variables() looks the codes up in the glossary; its full output (with units and
+this plant's normal range) goes into every RAG prompt as variable definitions.
+
+Retrieval query (changed after the development-set review): the query used to be the
+rule text plus the full glossary lines. Those lines are written in the vocabulary of
+definitions (units, "degF", "GPM", "leaving minus entering"), so the nearest chunks were
+the plant's unit and definition bullets: "Units in the data" was retrieved for 204 of 320
+rules, while the category definitions and the expert rules on sensor bias, PI tuning and
+low delta T were never retrieved. Two principled changes:
+  a) The query describes WHAT the rule is about: the equipment its variables belong to
+     ("chiller", "cooling tower", "three-way bypass valve", ...) plus the short name of
+     each variable (glossary text before the first parenthesis). Numbers (bin edges,
+     support, confidence, lift), units and normal ranges are left out: the embedding
+     model cannot compare numbers, and they only pull the query towards definitional text.
+  b) Information that is already in every prompt is not indexed (it would only take
+     top-k slots): the glossary, units and variable definitions (moved into glossary.md),
+     the category definitions (always in the [User] block, src/llm_diagnose.py) and the
+     plant layout (01_plant_design.md; its bullets mention chillers, pumps and towers, so
+     they matched almost every rule; a condensed layout line is in llm.plant_context,
+     which every arm receives). Excluded files: config.yaml -> rag.exclude_from_index.
+     HTML comments (<!-- ... -->) in the knowledge base are notes, not knowledge.
+
+Retrieval frequency on the development set:  python -m src.rag --report
 
 Owner: Member C
 """
@@ -40,6 +62,7 @@ GLOSSARY_FILE = "glossary.md"
 _CONFIG = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
 DEFAULT_MODEL = _CONFIG["rag"]["embedding_model"]
 DEFAULT_TOP_K = _CONFIG["rag"]["top_k"]
+INDEX_EXCLUDE = tuple(_CONFIG["rag"].get("exclude_from_index") or (GLOSSARY_FILE,))
 
 # Loaded once per Python process (see _get_index / _get_model).
 _models = {}
@@ -50,7 +73,7 @@ _state = {"index": None, "chunks": None}
 # 1. Documents -> chunks
 # ---------------------------------------------------------------------------
 
-def load_documents(folder=KB_DIR, exclude=(GLOSSARY_FILE,)):
+def load_documents(folder=KB_DIR, exclude=INDEX_EXCLUDE):
     """Split every .md file in `folder` into chunks.
 
     A chunk is one bullet point ("- ...", continuation lines included) or one
@@ -72,7 +95,8 @@ def load_documents(folder=KB_DIR, exclude=(GLOSSARY_FILE,)):
                                "section": section, "text": text})
             current.clear()
 
-        for line in path.read_text(encoding="utf-8").splitlines():
+        text = re.sub(r"<!--.*?-->", "", path.read_text(encoding="utf-8"), flags=re.S)
+        for line in text.splitlines():
             stripped = line.strip()
             if stripped.startswith("#"):              # heading: new section
                 flush()
@@ -157,22 +181,78 @@ def _load_glossary(folder=KB_DIR):
     return glossary
 
 
+_CODE_RE = re.compile(r"\b([A-Z][A-Z0-9_]*[A-Z0-9])\b")
+
+
+def _rule_codes(text):
+    """Variable codes in order of appearance, without duplicates."""
+    seen = []
+    for code in _CODE_RE.findall(text):
+        if code not in seen:
+            seen.append(code)
+    return seen
+
+
+def _glossary_entry(code, glossary):
+    """(definition, unit number) for a code, or (None, None) if it is not in the glossary."""
+    if code in glossary:
+        return glossary[code], None
+    m = re.match(r"^(.*)_(\d)$", code)
+    if m and m.group(1) in glossary:
+        return glossary[m.group(1)], m.group(2)
+    return None, None
+
+
+# Equipment a variable belongs to, from its prefix (longest prefix first).
+EQUIPMENT = (
+    ("CWL_PRI_", "primary chilled-water loop and pumps"),
+    ("CWL_SEC_", "secondary chilled-water loop, pumps and differential pressure"),
+    ("CDWL_", "condenser water loop and pumps"),
+    ("CHL_", "chiller"),
+    ("CT_", "cooling tower and fan"),
+    ("TWV_", "three-way bypass valve"),
+    ("OA_", "outdoor weather"),
+    ("PLANT_", "whole-plant power and efficiency"),
+)
+
+
+def retrieval_query(rule_text):
+    """What the rule is about, in words: its equipment, then the short name of each variable.
+
+    e.g. "Antecedent: CT_FAN_SPD_1=>=0.9; Consequent: CT_SW_TEMP_1=>=71.2; ..." ->
+         "cooling tower and fan. cooling tower fan speed; water leaving (supply)
+          temperature of a cooling tower"
+    Numbers, units and normal ranges are left out (see the module docstring).
+    Falls back to the rule text when no code is known.
+    """
+    glossary = _load_glossary()
+    equipment, names = [], []
+    for code in _rule_codes(rule_text):
+        for prefix, eq in EQUIPMENT:
+            if code.startswith(prefix):
+                if eq not in equipment:
+                    equipment.append(eq)
+                break
+        definition, _ = _glossary_entry(code, glossary)
+        if definition:
+            name = definition.split(" (")[0].strip()
+            if name not in names:
+                names.append(name)
+    if not names:
+        return rule_text
+    return "; ".join(equipment) + ". " + "; ".join(names)
+
+
 def describe_variables(text):
     """Find variable codes in `text` and return one definition line per code,
     e.g. "CT_SW_TEMP_1 = water leaving (supply) temperature of a cooling tower (degF), unit 1".
     Unknown names (e.g. the paper's "Cooling capacity") are skipped."""
     glossary = _load_glossary()
-    lines, seen = [], set()
-    for code in re.findall(r"\b([A-Z][A-Z0-9_]*[A-Z0-9])\b", text):
-        if code in seen:
-            continue
-        seen.add(code)
-        base, unit = code, None
-        m = re.match(r"^(.*)_(\d)$", code)
-        if code not in glossary and m:             # strip unit number _1.._3
-            base, unit = m.group(1), m.group(2)
-        if base in glossary:
-            lines.append(f"{code} = {glossary[base]}" + (f", unit {unit}" if unit else ""))
+    lines = []
+    for code in _rule_codes(text):
+        definition, unit = _glossary_entry(code, glossary)   # unit number _1.._3 stripped
+        if definition:
+            lines.append(f"{code} = {definition}" + (f", unit {unit}" if unit else ""))
     return lines
 
 
@@ -183,19 +263,57 @@ def describe_variables(text):
 def retrieve(rule_text, k=DEFAULT_TOP_K):
     """Return the k knowledge chunks most similar to the rule.
 
-    The query is the rule text plus the plain-English meaning of its variable
-    codes (from the glossary), which makes retrieval work for coded names.
+    The query is retrieval_query(rule_text): the rule's equipment and variable names
+    in words (see the module docstring for why not the raw rule text).
     Each result is a chunk dict with an extra "score" (cosine similarity).
     """
     index, chunks = _get_index()
-    query = rule_text
-    definitions = describe_variables(rule_text)
-    if definitions:
-        query += "\n" + "\n".join(definitions)
+    query = retrieval_query(rule_text)
     scores, ids = index.search(_embed([query], _state["model"]), min(k, len(chunks)))
     return [{**chunks[i], "score": float(s)} for s, i in zip(scores[0], ids[0]) if i >= 0]
 
 
+def retrieval_report(rules_csv=ROOT / "results" / "tables" / "experiment_rules.csv", k=DEFAULT_TOP_K):
+    """How often each knowledge chunk is retrieved for the rules in `rules_csv`.
+
+    Uses only the rule text (never the labels). Returns a DataFrame with one row per
+    chunk: source, id, section, times retrieved, share of rules, start of the text.
+    """
+    import pandas as pd
+    from src.llm_diagnose import rule_to_text
+    df = pd.read_csv(rules_csv)
+    _, chunks = _get_index()
+    counts = {c["id"]: 0 for c in chunks}
+    for r in df.itertuples():
+        rule = {"antecedent": r.antecedent.split(" AND "), "consequent": r.consequent.split(" AND "),
+                "support": r.support, "confidence": r.confidence, "lift": r.lift}
+        for c in retrieve(rule_to_text(rule), k):
+            counts[c["id"]] += 1
+    rep_ = pd.DataFrame([{"source": c["source"], "id": c["id"], "section": c["section"],
+                          "retrieved": counts[c["id"]], "share_of_rules": counts[c["id"]] / len(df),
+                          "text": c["text"][:90]} for c in chunks])
+    return rep_.sort_values(["retrieved", "id"], ascending=[False, True]).reset_index(drop=True)
+
+
 if __name__ == "__main__":
-    for c in retrieve("Antecedent: CT_FAN_SPD_1=high; Consequent: CT_SW_TEMP_1=high"):
-        print(f"{c['score']:.3f}  [{c['source']}]  {c['text'][:100]}")
+    import argparse
+    ap = argparse.ArgumentParser(description="Knowledge-base retrieval")
+    ap.add_argument("--report", action="store_true",
+                    help="retrieval frequency per chunk on results/tables/experiment_rules.csv")
+    ap.add_argument("--rules", default=str(ROOT / "results" / "tables" / "experiment_rules.csv"))
+    ap.add_argument("--out", help="also save the report as CSV")
+    args = ap.parse_args()
+    if args.report:
+        import pandas as pd
+        rep_ = retrieval_report(args.rules)
+        pd.set_option("display.width", 220, "display.max_colwidth", 90, "display.max_rows", 200)
+        print(rep_.drop(columns="section").to_string(index=False))
+        print("\nby file:\n" + rep_.groupby("source")["retrieved"].sum().to_string())
+        print(f"never retrieved: {int((rep_.retrieved == 0).sum())} of {len(rep_)} chunks")
+        if args.out:
+            rep_.to_csv(args.out, index=False)
+    else:
+        q = "Antecedent: CT_FAN_SPD_1=>=0.9; Consequent: CT_SW_TEMP_1=>=71.2"
+        print("query:", retrieval_query(q))
+        for c in retrieve(q):
+            print(f"{c['score']:.3f}  [{c['source']}]  {c['text'][:100]}")
