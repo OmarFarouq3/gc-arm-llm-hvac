@@ -7,13 +7,12 @@ reported, whatever it shows.
 | Part | Arm | Status |
 |---|---|---|
 | A (written 2026-12-03) | `residual`: control-law residual evidence | **Failed its development check; not tested** (section A8) |
-| B (written 2026-12-03) | `learned_prior`: leave-one-fault-out prior | Design fixed; the variant is chosen on the dev set (section B5), then frozen |
+| B (written 2026-12-03) | `learned_prior`: leave-one-fault-out prior | **Abandoned before its variant was chosen; not tested** (section B8) |
 
 | Item | Value |
 |---|---|
-| Frozen at commit | _(fill in after the dev check of part B, before the test run)_ |
-| Chosen variant / threshold | _(fill in: `improvement.prior_variant`, `improvement.prior_threshold`)_ |
-| Test run date | _(fill in)_ |
+| Frozen at commit | none: neither arm reached a test run |
+| Test run | none: the seed-44 sample was never run, saved or inspected |
 
 ---
 
@@ -272,3 +271,21 @@ its cache). After that run, the rules in B4 choose the variant.
 4. **Base rate.** The training pool has 18.7% anomalies. The dev and test samples have
    about 32%, because at least 10 anomalies are sampled per file. The prior is not
    recalibrated to the sample.
+
+## B8. Decision (2026-12-03): abandoned, not tested
+
+The team abandoned the learned prior after the development check in B5. This was before
+the variant (a) dev run, before a variant was chosen, and before any test run. The main
+reason is risk B7.1. The prior's skill comes almost only from rules that occur unchanged
+in other fault files (AUC 0.82 on those, 0.46 on the rest). That makes it a proxy for the
+comparison with the fault-free year, which defines the label and which this project ruled
+out as circular evidence for the LLM. A gain built on it would not show better diagnosis
+by the LLM.
+
+What remains as reported results:
+- the dev AUCs in B5;
+- the in-sample dev numbers of variant (b), which are not a test result.
+
+`improvement.prior_variant` stays `null`, so the `learned_prior` arm refuses to run. The
+code is kept so that the numbers in B5 can be reproduced (`python -m src.analyse_prior`).
+The seed-44 sample was never run, saved or inspected, and it remains unused.

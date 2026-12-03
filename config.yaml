@@ -94,7 +94,7 @@ improvement:
   residual_band: [5, 95]   # our choice: normal = 5th-95th percentile of the check in the fault-free year
   # Learned prior (src/learned_prior.py, report/preregistration.md part B)
   prior_exclude_seeds: [43, 44]  # test samples (drawn or pre-registered) never used to train the prior; dev (seed 42) always excluded
-  prior_variant: null      # "context" (a) or "filter" (b): set ONCE from the dev check, before the test
+  prior_variant: null      # ABANDONED 2026-12-03 (preregistration.md B8): stays null, the arm is not run
   prior_threshold: null    # variant b: set from the dev check (null on dev = choose it there)
 
 seed: 42
