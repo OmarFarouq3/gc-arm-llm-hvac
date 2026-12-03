@@ -13,8 +13,12 @@ Pipeline
        confounder   RAG + confounder evidence, 3 runs             (our improvement, part 1)
        vote         RAG, majority vote over 5 runs                (our improvement, part 2)
        full         RAG + confounder evidence + majority vote     (our improvement)
-   The plant's normal operating ranges (config.yaml -> llm.plant_context) are added to the
-   context of every arm, so the comparison stays fair.
+       residual     RAG + control-law residual evidence, 3 runs   (final improvement, src/residuals.py)
+       paper_rag_fixedkb  paper_rag with prompt version "fixed"   (ablation: PR #36 knowledge)
+   Every arm uses the prompt version in config.yaml -> llm.prompt_version ("paper" by
+   default), except paper_rag_fixedkb, which is always "fixed". The plant's normal
+   operating ranges (llm.plant_context, per version) are added to the context of every
+   arm, so the comparison stays fair.
 3. Scores (src/evaluate.py): accuracy, FAR, MAR, macro-F1, consistency between runs,
    and binary detection accuracy; the threshold baseline (src/baseline_threshold.py) is
    scored on the same rules (paper Table 3).
@@ -24,7 +28,8 @@ Pipeline
    convention (all runs of a non-vote arm, the single vote prediction of a vote arm).
 4. Cache safety: every llm_<arm>.csv stores a fingerprint (llm_diagnose.prompt_fingerprint)
    of all prompts the arm sends (rule set, retrieved knowledge, glossary, plant context,
-   confounder lines, instructions) plus model, temperature, top_p and runs. A cached table
+   confounder / residual lines, instructions) plus prompt version, model, temperature,
+   top_p and runs. A cached table
    is reused only when its fingerprint matches; otherwise the run stops BEFORE any LLM
    call and asks for --force (re-run) instead of silently scoring stale answers.
 
@@ -38,6 +43,8 @@ Run:
     python -m src.run_experiment --arms paper_norag paper_rag
     python -m src.run_experiment                        # all arms (cached arms are reused)
     python -m src.run_experiment --export-handcheck     # 50 rules for the blind hand check
+    python -m src.run_experiment --seed 44 --arms paper_norag paper_rag residual
+                                                        # pre-registered test (report/preregistration.md)
 
 The LLM never sees the fault name, the file, the ground-truth label or the fault-free
 statistics: only the rule, its support / confidence / lift, and the context.
@@ -81,6 +88,11 @@ ARMS = {
     # says nothing otherwise. Evaluated on a FRESH rule sample (--seed), not the dev set.
     "confounder_v2": {"rag": True, "confounder": "confounded_only", "vote": False},
     "full_v2":       {"rag": True, "confounder": "confounded_only", "vote": True},
+    # Final improvement (report/preregistration.md): standard control / consistency /
+    # efficiency checks on the rule's own data (src/residuals.py), same version as paper_rag.
+    "residual":      {"rag": True, "confounder": False, "vote": False, "residual": True},
+    # Ablation: the paper arm with the knowledge/prompt fixes of PR #36 ("fixed" version).
+    "paper_rag_fixedkb": {"rag": True, "confounder": False, "vote": False, "version": "fixed"},
 }
 ORIGINAL_ARMS = ["paper_norag", "paper_rag", "confounder", "vote", "full"]
 
@@ -106,10 +118,32 @@ def settings(cfg: dict | None = None) -> dict:
     vt = imp.get("vote_temperature")
     s["vote_temperature"] = s["temperature"] if vt is None else float(vt)
     s["confounder_vars"] = list(imp.get("confounder_vars") or ["OA_TEMP", "OA_TEMP_WB"])
+    s["prompt_version"] = llm.get("prompt_version", "paper")
+    pc = llm.get("plant_context") or {}
+    if not isinstance(pc, dict):        # older config: one list for every version
+        pc = {"paper": pc, "fixed": pc}
+    s["plant_context"] = {v: list(pc.get(v) or []) for v in ("paper", "fixed")}
+    s["residual_max_lines"] = int(imp.get("residual_max_lines", 4))
+    s["residual_min_rows"] = int(imp.get("residual_min_rows", 4))
+    s["residual_band"] = tuple(imp.get("residual_band", (5, 95)))
     return s
 
 
+def arm_version(name: str, s: dict) -> str:
+    """Prompt version of an arm: its own ("version" in ARMS) or the config's."""
+    return ARMS[name].get("version") or s["prompt_version"]
+
+
+_DF_CACHE: dict[str, pd.DataFrame] = {}
+
+
 def _load_processed(stem: str) -> pd.DataFrame:
+    if stem not in _DF_CACHE:
+        _DF_CACHE[stem] = _read_processed(stem)
+    return _DF_CACHE[stem]
+
+
+def _read_processed(stem: str) -> pd.DataFrame:
     folder = ROOT / ((load_config().get("data") or {}).get("processed_dir", "data/processed"))
     for ext, reader in ((".parquet", pd.read_parquet), (".pkl", pd.read_pickle)):
         p = folder / f"{stem}{ext}"
@@ -166,13 +200,30 @@ def _rule_key(file: str, antecedent, consequent) -> tuple:
     return (file, a, c)
 
 
-def dev_rule_keys() -> set:
-    """Rules of the development run (results/tables/experiment_rules.csv)."""
-    path = ROOT / "results" / "tables" / "experiment_rules.csv"
+def _keys_of(path: Path) -> set:
     if not path.exists():
         return set()
     df = pd.read_csv(path)
     return {_rule_key(r.file, r.antecedent, r.consequent) for r in df.itertuples()}
+
+
+def dev_rule_keys() -> set:
+    """Rules of the development run (results/tables/experiment_rules.csv)."""
+    return _keys_of(ROOT / "results" / "tables" / "experiment_rules.csv")
+
+
+def used_rule_keys(seed: int, tables: Path | None = None) -> dict:
+    """Rules already used, to be excluded from a fresh test sample with `seed`:
+    the development set (results/tables/experiment_rules.csv) and every earlier test
+    sample (results/tables/test_seed<N>/experiment_rules.csv, N != seed).
+    Returns {source name: set of keys}."""
+    tables = tables or ROOT / "results" / "tables"
+    used = {"dev (seed 42)": _keys_of(tables / "experiment_rules.csv")}
+    for folder in sorted(tables.glob("test_seed*")):
+        n = folder.name.replace("test_seed", "")
+        if n.isdigit() and int(n) != seed:
+            used[folder.name] = _keys_of(folder / "experiment_rules.csv")
+    return used
 
 
 def evaluation_set(s: dict, specs: dict) -> list[dict]:
@@ -221,14 +272,39 @@ def confounder_line(rule: dict, s: dict, specs: dict, mode: str = "both") -> str
     return None
 
 
-def make_extra_lines(arm: dict, s: dict, specs: dict):
+_REFERENCE: dict = {}
+
+
+def residual_reference(s: dict) -> dict:
+    """Fault-free reference of the residual checks (fitted once per process)."""
+    from src import residuals as rs
+    band = tuple(s["residual_band"])
+    if band not in _REFERENCE:
+        _REFERENCE[band] = rs.fit_reference(_load_processed("ChillerPlant"), band)
+    return _REFERENCE[band]
+
+
+def residual_lines(rule: dict, s: dict, specs: dict) -> list[str]:
+    """Control / consistency / efficiency evidence for the rule, computed on the file it
+    was mined from (src/residuals.py). Only the rule's items and its file are used."""
+    from src import residuals as rs
+    stem = rule["file"]
+    return rs.residual_lines(rule, _load_processed(stem), transactions(stem, specs),
+                             residual_reference(s), s["residual_max_lines"], s["residual_min_rows"])
+
+
+def make_extra_lines(arm: dict, s: dict, specs: dict, version: str | None = None):
+    version = version or arm.get("version") or s["prompt_version"]
+
     def fn(rule):
-        lines = list(s["plant_context"])
+        lines = list(s["plant_context"][version])
         if arm["confounder"]:
             mode = "confounded_only" if arm["confounder"] == "confounded_only" else "both"
             line = confounder_line(rule, s, specs, mode)
             if line:
                 lines.append(line)
+        if arm.get("residual"):
+            lines += residual_lines(rule, s, specs)
         return lines
     return fn
 
@@ -255,14 +331,16 @@ def plan_arm(name: str, rules: list[dict], s: dict, specs: dict) -> dict:
     """
     from src import llm_diagnose as llm
     arm = ARMS[name]
-    extra = make_extra_lines(arm, s, specs)
+    version = arm_version(name, s)
+    extra = make_extra_lines(arm, s, specs, version)
     prompt_rules = _prompt_rules(rules)
     # extra_lines_fn receives the prompt rule; look the full rule up by position
     lookup = {id(pr): rules[i] for i, pr in enumerate(prompt_rules)}
-    prompts = llm.build_prompts(prompt_rules, arm["rag"], lambda pr: extra(lookup[id(pr)]))
+    prompts = llm.build_prompts(prompt_rules, arm["rag"], lambda pr: extra(lookup[id(pr)]), version)
     runs = s["vote_runs"] if arm["vote"] else s["runs"]
     temperature = s["vote_temperature"] if arm["vote"] else s["temperature"]
-    fp = llm.prompt_fingerprint(prompts, runs, temperature, keys=[r.get("file") for r in rules])
+    fp = llm.prompt_fingerprint(prompts, runs, temperature, keys=[r.get("file") for r in rules],
+                                version=version)
     path = TABLES / f"llm_{name}.csv"
     status = "new"
     if path.exists():
@@ -270,7 +348,8 @@ def plan_arm(name: str, rules: list[dict], s: dict, specs: dict) -> dict:
         stored = set(cached["fingerprint"].dropna().astype(str)) if "fingerprint" in cached else set()
         status = "cached" if stored == {fp} else "stale"
     return {"name": name, "prompt_rules": prompt_rules, "prompts": prompts, "runs": runs,
-            "temperature": temperature, "fingerprint": fp, "path": path, "status": status}
+            "temperature": temperature, "fingerprint": fp, "path": path, "status": status,
+            "version": version}
 
 
 def _rel(path: Path) -> str:
@@ -405,7 +484,8 @@ def significance_table(runs_by_arm: dict, y_true: list, seed: int, n_boot: int =
                "mcnemar_p_median": mc["p_median"]}
         for m in METRICS:
             row.update({f"{m}_diff": c[m]["diff"], f"{m}_ci_low": c[m]["ci_low"],
-                        f"{m}_ci_high": c[m]["ci_high"], f"{m}_p": c[m]["p_value"]})
+                        f"{m}_ci_high": c[m]["ci_high"], f"{m}_p": c[m]["p_value"],
+                        f"{m}_p_worse": c[m]["p_worse"]})
         rows.append(row)
     sig = pd.DataFrame(rows)
     if not len(sig):
@@ -417,6 +497,44 @@ def significance_table(runs_by_arm: dict, y_true: list, seed: int, n_boot: int =
             adj[family] = ev.holm(sig.loc[family, f"{m}_p"].astype(float).tolist())
         sig[f"{m}_p_holm"] = adj
     return sig
+
+
+PREREG_ALPHA = 0.05
+
+
+def prereg_verdict(sig: pd.DataFrame, arm: str = "residual", alpha: float = PREREG_ALPHA) -> dict:
+    """The pre-registered success criterion (report/preregistration.md), arm vs paper_rag.
+
+    Two primary hypotheses, Holm-corrected together: H1 FAR lower, H2 macro-F1 higher
+    (one-sided paired bootstrap over rules, all runs). Safeguard for H1: MAR must NOT be
+    significantly higher (one-sided p_worse < alpha, uncorrected, i.e. strict).
+    Success = (H1 rejected AND MAR not significantly higher) OR H2 rejected.
+    Accuracy is reported but does not count.
+    """
+    row = sig[(sig["a"] == REFERENCE) & (sig["b"] == arm)]
+    if row.empty:
+        return {"arm": arm, "available": False}
+    r = row.iloc[0]
+    p_far, p_f1 = ev.holm([float(r["far_p"]), float(r["macro_f1_p"])])
+    mar_worse = float(r["mar_p_worse"]) < alpha
+    h1 = p_far < alpha and not mar_worse
+    h2 = p_f1 < alpha
+    return {"arm": arm, "available": True, "far_diff": float(r["far_diff"]), "far_p_holm": p_far,
+            "mar_diff": float(r["mar_diff"]), "mar_p_worse": float(r["mar_p_worse"]),
+            "mar_significantly_higher": mar_worse, "macro_f1_diff": float(r["macro_f1_diff"]),
+            "macro_f1_p_holm": p_f1, "far_criterion": h1, "macro_f1_criterion": h2,
+            "success": bool(h1 or h2)}
+
+
+def format_verdict(v: dict) -> str:
+    if not v.get("available"):
+        return f"pre-registered criterion: {v['arm']} vs {REFERENCE} not available"
+    return (f"PRE-REGISTERED CRITERION ({v['arm']} vs {REFERENCE}, Holm over FAR and macro-F1):\n"
+            f"  FAR diff {v['far_diff']:+.4f}, Holm p {v['far_p_holm']:.4f}; MAR diff {v['mar_diff']:+.4f}, "
+            f"p(MAR higher) {v['mar_p_worse']:.4f} -> FAR criterion {'MET' if v['far_criterion'] else 'not met'}\n"
+            f"  macro-F1 diff {v['macro_f1_diff']:+.4f}, Holm p {v['macro_f1_p_holm']:.4f} -> "
+            f"macro-F1 criterion {'MET' if v['macro_f1_criterion'] else 'not met'}\n"
+            f"  RESULT: {'SUCCESS' if v['success'] else 'NO SIGNIFICANT IMPROVEMENT'}")
 
 
 def score_threshold(rules: list[dict], y_true: list) -> dict:
@@ -488,8 +606,8 @@ def _install_fake_llm(seed: int = 0):
                 "completion_tokens": 0, "total_tokens": 0}
 
     llm.classify_rule = fake
-    rag.retrieve = lambda text, k=None: []
-    rag.describe_variables = lambda text: []
+    rag.retrieve = lambda text, k=None, version=None: []
+    rag.describe_variables = lambda text, version=None: []
 
 
 # ---------------------------------------------------------------------------
@@ -512,14 +630,16 @@ def main(argv=None):
         s["max_rules_per_file"] = args.max_rules
     global TABLES
     if args.seed is not None:
-        s["exclude_keys"] = dev_rule_keys()
-        if not s["exclude_keys"]:
+        used = used_rule_keys(args.seed)
+        if not used["dev (seed 42)"]:
             raise SystemExit("results/tables/experiment_rules.csv not found: run the development set first")
+        s["exclude_keys"] = set().union(*used.values())
         s["seed"] = args.seed
         TABLES = TABLES / f"test_seed{args.seed}"
         from src import llm_diagnose as llm
         llm.RESULTS_DIR = TABLES
-        print(f"FRESH TEST SAMPLE: seed {args.seed}, {len(s['exclude_keys'])} development rules excluded, "
+        print(f"FRESH TEST SAMPLE: seed {args.seed}, {len(s['exclude_keys'])} earlier rules excluded "
+              f"({', '.join(f'{k}: {len(v)}' for k, v in used.items())}), "
               f"outputs in {TABLES.relative_to(ROOT)}")
     if args.export_handcheck:
         export_handcheck(s, specs)
@@ -546,7 +666,8 @@ def main(argv=None):
     plans = {}
     for name in args.arms:
         plans[name] = plan_arm(name, rules, s, specs)
-        print(f"  {name}: {plans[name]['status']} (fingerprint {plans[name]['fingerprint']})")
+        print(f"  {name}: {plans[name]['status']} (prompt version {plans[name]['version']}, "
+              f"fingerprint {plans[name]['fingerprint']})")
     stale = [p for p in plans.values() if p["status"] == "stale"]
     if stale and not force:
         raise SystemExit(stale_message(stale))
@@ -568,6 +689,8 @@ def main(argv=None):
     if len(sig):
         sig.to_csv(TABLES / "significance.csv", index=False)
         print(f"saved {(TABLES / 'significance.csv').relative_to(ROOT)}")
+        if "residual" in runs_by_arm and REFERENCE in runs_by_arm:
+            print("\n" + format_verdict(prereg_verdict(sig)))
 
 
 if __name__ == "__main__":

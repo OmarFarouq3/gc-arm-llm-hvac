@@ -22,8 +22,29 @@ RULE = {"antecedent": ["CHL_CDDT_1=[7.5,8.1)"],
 # Prompt
 # ---------------------------------------------------------------------------
 
+PAPER_USER = (
+    '[User]\nPlease reply in JSON with three fields: 1. "validity": true or false; '
+    '2. "label": one of {"0 Invalid rules", "1 Design anomaly", "2 Operational anomaly", '
+    '"3 Performance degradation"}; 3. "reason": concise (<=60 words) explanation. '
+    'validity is true only if the rule indicates an anomaly (labels 1-3); for label 0 it is false.')
+
+
+def test_paper_version_is_the_pre_fix_prompt():
+    user = llm.build_prompt(llm.rule_to_text(RULE), None, version="paper")[1]["content"]
+    assert user.endswith("[Context]\nNone\n\n" + PAPER_USER)
+    assert "Categories:" not in user and "Normal operation" not in user
+
+
+def test_default_version_comes_from_config():
+    assert llm.DEFAULT_VERSION == rag.DEFAULT_VERSION == "paper"
+    rule_text = llm.rule_to_text(RULE)
+    assert llm.build_prompt(rule_text, None) == llm.build_prompt(rule_text, None, version="paper")
+    with pytest.raises(ValueError):
+        llm.build_prompt(rule_text, None, version="other")
+
+
 def test_prompt_has_category_definitions_without_context():
-    user = llm.build_prompt(llm.rule_to_text(RULE), None)[1]["content"]
+    user = llm.build_prompt(llm.rule_to_text(RULE), None, version="fixed")[1]["content"]
     assert "[Context]\nNone" in user                      # no-RAG arm still gets definitions
     for k, name in llm.LABELS.items():
         assert f"- {name}: {llm.CATEGORY_DEFINITIONS[k]}" in user
@@ -59,8 +80,17 @@ def test_parse_label_rejects_garbage():
 # Fingerprint (cache safety)
 # ---------------------------------------------------------------------------
 
-def _prompts(rule=RULE, extra=None):
-    return [(llm.build_prompt(llm.rule_to_text(rule), None, extra), "")]
+def _prompts(rule=RULE, extra=None, version="fixed"):
+    return [(llm.build_prompt(llm.rule_to_text(rule), None, extra, version), "")]
+
+
+def test_fingerprint_includes_prompt_version():
+    # the same messages under another version label must not share a cache
+    same = _prompts()
+    assert (llm.prompt_fingerprint(same, 3, 0.7, keys=["f1"], version="fixed")
+            != llm.prompt_fingerprint(same, 3, 0.7, keys=["f1"], version="paper"))
+    assert (llm.prompt_fingerprint(_prompts(version="paper"), 3, 0.7, keys=["f1"], version="paper")
+            != llm.prompt_fingerprint(_prompts(version="fixed"), 3, 0.7, keys=["f1"], version="fixed"))
 
 
 def test_fingerprint_is_stable_and_sensitive():
@@ -101,14 +131,31 @@ def test_comments_are_not_chunks(tmp_path):
 
 
 def test_index_excludes_always_present_files():
-    sources = {c["source"] for c in rag.load_documents()}
+    sources = {c["source"] for c in rag.documents("fixed")}
     assert "glossary.md" not in sources and "01_plant_design.md" not in sources
-    texts = " ".join(c["text"] for c in rag.load_documents())
+    texts = " ".join(c["text"] for c in rag.documents("fixed"))
     assert "Category 0" not in texts and "Units in the data" not in texts
 
 
+def test_paper_index_is_the_frozen_knowledge_base():
+    chunks = rag.documents("paper")
+    sources = {c["source"] for c in chunks}
+    assert sources == {"01_plant_design.md", "02_control_sequence.md", "03_expert_rules.md",
+                       "04_rule_categories.md"}                  # glossary not indexed, README.txt ignored
+    texts = " ".join(c["text"] for c in chunks)
+    assert "Units in the data" in texts and "Category 0" in texts   # the pre-fix content
+    assert len(chunks) == 44                                     # as reported before PR #36
+
+
+def test_paper_query_is_rule_text_plus_glossary_lines():
+    rule_text = llm.rule_to_text(RULE)
+    q = rag.retrieval_query(rule_text, "paper")
+    assert q == rule_text + "\n" + "\n".join(rag.describe_variables(rule_text, "paper"))
+    assert rag.describe_variables(rule_text, "paper") == ["CHL_SWCD_TEMP_1 = condenser water leaving a chiller (degF), unit 1"]
+
+
 def test_retrieval_query_has_equipment_and_names_but_no_numbers():
-    q = rag.retrieval_query(llm.rule_to_text(RULE))
+    q = rag.retrieval_query(llm.rule_to_text(RULE), "fixed")
     assert q.startswith("chiller. ")
     assert "condenser-water temperature rise through a chiller" in q
     assert not re.search(r"\d", q)                      # no bins, support, units' ranges
@@ -117,7 +164,7 @@ def test_retrieval_query_has_equipment_and_names_but_no_numbers():
 
 def test_glossary_covers_every_mined_variable():
     specs = json.loads((ROOT / "results" / "breakpoints.json").read_text(encoding="utf-8"))
-    g = rag._load_glossary()
+    g = rag._load_glossary(version="fixed")
     missing = [v for v in specs if rag._glossary_entry(v, g)[0] is None]
     assert missing == []
 

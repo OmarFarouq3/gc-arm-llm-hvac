@@ -335,6 +335,8 @@ def bootstrap_diff_runs(y_true, runs_a, runs_b, metric="accuracy",
     majority prediction. Each resample draws rules with replacement (the same rules for
     both arms and all runs). For far and mar LOWER is better, so a negative diff means
     B is better. p_value = share of resamples where B was not better (one-sided).
+    p_worse = share of resamples where B was not worse (one-sided test that B is WORSE,
+    e.g. "MAR significantly higher" in report/preregistration.md).
     """
     yt, ra = _clean_runs(y_true, runs_a)
     _, rb = _clean_runs(y_true, runs_b)
@@ -350,17 +352,19 @@ def bootstrap_diff_runs(y_true, runs_a, runs_b, metric="accuracy",
             diffs.append(d)
     diffs = np.array(diffs)
     if len(diffs) == 0:          # metric undefined (e.g. FAR when an arm never flags)
-        lo = hi = p = float("nan")
+        lo = hi = p = p_worse = float("nan")
     else:
         lo, hi = np.percentile(diffs, [100 * (1 - ci) / 2, 100 * (1 + ci) / 2])
         lower_is_better = metric in ("far", "mar")
         p = float(np.mean(diffs >= 0 if lower_is_better else diffs <= 0))
+        p_worse = float(np.mean(diffs <= 0 if lower_is_better else diffs >= 0))
     return {
         "metric": metric,
         "diff": float(observed),
         "ci_low": float(lo),
         "ci_high": float(hi),
         "p_value": p,
+        "p_worse": p_worse,
         "n_boot": int(len(diffs)),
         "runs_a": int(len(ra)),
         "runs_b": int(len(rb)),
