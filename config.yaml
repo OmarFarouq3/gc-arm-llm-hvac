@@ -92,6 +92,10 @@ improvement:
   residual_max_lines: 4    # our choice: at most 4 control/consistency/efficiency lines per rule (src/residuals.py)
   residual_min_rows: 4     # our choice: a check needs >= 4 rows (1 hour) where the rule holds and it applies
   residual_band: [5, 95]   # our choice: normal = 5th-95th percentile of the check in the fault-free year
+  # Learned prior (src/learned_prior.py, report/preregistration.md part B)
+  prior_exclude_seeds: [43, 44]  # test samples (drawn or pre-registered) never used to train the prior; dev (seed 42) always excluded
+  prior_variant: null      # "context" (a) or "filter" (b): set ONCE from the dev check, before the test
+  prior_threshold: null    # variant b: set from the dev check (null on dev = choose it there)
 
 seed: 42
 
