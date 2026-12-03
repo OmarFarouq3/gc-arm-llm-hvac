@@ -51,6 +51,17 @@ Run:
                                                         # dev check of the learned prior
     python -m src.run_experiment --seed 44 --arms paper_norag paper_rag learned_prior
                                                         # pre-registered test (report/preregistration.md)
+    python -m src.run_experiment --seed 43 --arms paper_norag paper_rag --model qwen3:8b
+    python -m src.run_experiment --seed 43 --arms paper_norag paper_rag \
+        --model qwen/qwen3-235b-a22b-2507 --base-url https://openrouter.ai/api/v1
+                                                        # model-size comparison on the seed-43 sample
+    python -m src.run_experiment --seed 43 --arms paper_rag --model M --base-url U --check-model 2
+                                                        # 2 test calls: what is sent, reasoning, JSON
+
+Other models (--model / --base-url, src/llm_diagnose.configure): outputs go to
+<sample folder>/model_<safe name>/, so the default model's tables are never touched. The
+fingerprint then includes the model, the base URL and the reasoning switch. With --seed N
+and a saved sample in test_seed<N>/, the draw must equal it (check_saved_sample).
 
 The LLM never sees the fault name, the file, the ground-truth label or the fault-free
 statistics: only the rule, its support / confidence / lift, and the context.
@@ -265,6 +276,28 @@ def used_rule_keys(seed: int, tables: Path | None = None) -> dict:
         if n.isdigit() and int(n) != seed:
             used[folder.name] = _keys_of(folder / "experiment_rules.csv")
     return used
+
+
+def safe_model_name(model: str) -> str:
+    """Folder-safe model name: "qwen/qwen3-235b-a22b-2507" -> "qwen_qwen3-235b-a22b-2507"."""
+    import re
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", model).strip("_")
+
+
+def check_saved_sample(rules: list[dict], path: Path) -> bool:
+    """True if `path` (a saved experiment_rules.csv) holds exactly these rules, in this
+    order, with these labels; False if there is no saved sample; SystemExit on a mismatch."""
+    if not path.exists():
+        return False
+    saved = pd.read_csv(path)
+    now = [(r["file"], " AND ".join(r["antecedent"]), " AND ".join(r["consequent"]), int(r["label"]))
+           for r in rules]
+    old = list(zip(saved["file"], saved["antecedent"], saved["consequent"], saved["label"].astype(int)))
+    if now != old:
+        diff = sum(a != b for a, b in zip(now, old)) + abs(len(now) - len(old))
+        raise SystemExit(f"the drawn sample differs from {_rel(path)} in {diff} rules: "
+                         "results would not be comparable; nothing was run")
+    return True
 
 
 def evaluation_set(s: dict, specs: dict) -> list[dict]:
@@ -751,6 +784,31 @@ def _install_fake_llm(seed: int = 0):
 
 
 # ---------------------------------------------------------------------------
+# Test calls for a new model (--check-model)
+# ---------------------------------------------------------------------------
+
+def check_model(rules: list[dict], s: dict, specs: dict, n: int = 2) -> list[dict]:
+    """Send the paper_rag prompts of the first n rules once; print the parameters sent
+    (never the key), whether reasoning text came back and whether the JSON parsed."""
+    from src import llm_diagnose as llm
+    plan = plan_arm("paper_rag", rules[:n], s, specs)
+    print(f"endpoint {llm.describe_endpoint()}")
+    out = []
+    for i, (prompt, _) in enumerate(plan["prompts"]):
+        r = llm.classify_rule(prompt)
+        out.append(r)
+        print(f"\ncall {i + 1}: sent {r['request']}")
+        print(f"  reasoning text returned: {r['reasoning_chars']} chars; JSON parsed: {not r['failed']}"
+              f"{'' if not r['error'] else ' (' + r['error'][:200] + ')'}")
+        print(f"  tokens prompt/completion: {r['prompt_tokens']}/{r['completion_tokens']}; "
+              f"latency {r['latency_s'] and round(r['latency_s'], 1)} s")
+        print(f"  answer: {r['raw'][:300]!r}")
+    ok = all(not r["failed"] and r["reasoning_chars"] == 0 for r in out)
+    print(f"\nCHECK {'PASSED' if ok else 'FAILED'}: {n} calls, no reasoning text and valid JSON required")
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -763,6 +821,12 @@ def main(argv=None):
     p.add_argument("--force", action="store_true", help="re-run arms even if their CSV exists")
     p.add_argument("--dry-run", action="store_true", help="fake LLM answers (tests the pipeline)")
     p.add_argument("--export-handcheck", action="store_true")
+    p.add_argument("--model", help="LLM name (default: LLM_MODEL in .env / llm.model); outputs in "
+                                   "<sample folder>/model_<name>/")
+    p.add_argument("--base-url", help="OpenAI-compatible endpoint (default: LLM_BASE_URL in .env); "
+                                      "key from OPENROUTER_API_KEY (openrouter.ai) or OPENAI_API_KEY")
+    p.add_argument("--check-model", type=int, metavar="N",
+                   help="send N paper_rag prompts of the sample, print what was sent and returned, save nothing")
     args = p.parse_args(argv)
 
     s, specs = settings(), load_specs()
@@ -784,6 +848,15 @@ def main(argv=None):
     if args.export_handcheck:
         export_handcheck(s, specs)
         return
+    sample_dir = TABLES
+    if args.model or args.base_url:
+        from src import llm_diagnose as llm
+        endpoint = llm.configure(args.model, args.base_url,
+                                 supported=[] if args.dry_run else None,   # dry run: no lookup
+                                 require_key=not args.dry_run)
+        TABLES = TABLES / f"model_{safe_model_name(llm.SETTINGS['model'])}"
+        llm.RESULTS_DIR = TABLES
+        print(f"MODEL: {endpoint} -> outputs in {_rel(TABLES)}")
     if args.dry_run:
         _install_fake_llm(s["seed"])
         TABLES = TABLES / "dry_run"
@@ -793,6 +866,12 @@ def main(argv=None):
     arms = resolve_arms(args.arms, s)
     rules = evaluation_set(s, specs)
     y_true = [r["label"] for r in rules]
+    if args.seed is not None and check_saved_sample(rules, sample_dir / "experiment_rules.csv"):
+        print(f"sample check: the seed-{args.seed} draw equals {_rel(sample_dir / 'experiment_rules.csv')} "
+              f"({len(rules)} rules, same order and labels)")
+    if args.check_model:
+        check_model(rules, s, specs, args.check_model)
+        return
     TABLES.mkdir(parents=True, exist_ok=True)
     pd.DataFrame([{"rule_id": i, "file": r["file"], "fault": r["fault"], "label": r["label"],
                    "antecedent": " AND ".join(r["antecedent"]), "consequent": " AND ".join(r["consequent"]),
