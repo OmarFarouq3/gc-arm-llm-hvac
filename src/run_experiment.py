@@ -15,6 +15,10 @@ Pipeline
        full         RAG + confounder evidence + majority vote     (our improvement)
        residual     RAG + control-law residual evidence, 3 runs   (final improvement, src/residuals.py)
        paper_rag_fixedkb  paper_rag with prompt version "fixed"   (ablation: PR #36 knowledge)
+       prior_context  paper_rag + one learned-prior line, 3 runs  (src/learned_prior.py, variant a)
+       prior_filter   paper_rag's answers, anomaly answers dropped where the learned prior is
+                      below a threshold chosen on dev; NO LLM call (variant b)
+       learned_prior  the variant chosen on dev (config improvement.prior_variant)
    Every arm uses the prompt version in config.yaml -> llm.prompt_version ("paper" by
    default), except paper_rag_fixedkb, which is always "fixed". The plant's normal
    operating ranges (llm.plant_context, per version) are added to the context of every
@@ -43,7 +47,9 @@ Run:
     python -m src.run_experiment --arms paper_norag paper_rag
     python -m src.run_experiment                        # all arms (cached arms are reused)
     python -m src.run_experiment --export-handcheck     # 50 rules for the blind hand check
-    python -m src.run_experiment --seed 44 --arms paper_norag paper_rag residual
+    python -m src.run_experiment --arms paper_rag prior_context prior_filter
+                                                        # dev check of the learned prior
+    python -m src.run_experiment --seed 44 --arms paper_norag paper_rag learned_prior
                                                         # pre-registered test (report/preregistration.md)
 
 The LLM never sees the fault name, the file, the ground-truth label or the fault-free
@@ -93,7 +99,14 @@ ARMS = {
     "residual":      {"rag": True, "confounder": False, "vote": False, "residual": True},
     # Ablation: the paper arm with the knowledge/prompt fixes of PR #36 ("fixed" version).
     "paper_rag_fixedkb": {"rag": True, "confounder": False, "vote": False, "version": "fixed"},
+    # Learned prior (src/learned_prior.py, report/preregistration.md part B). "learned_prior"
+    # stands for the variant chosen on the dev set (config improvement.prior_variant).
+    "prior_context": {"rag": True, "confounder": False, "vote": False, "prior": "context"},
+    "prior_filter":  {"rag": True, "confounder": False, "vote": False, "prior": "filter",
+                      "derived_from": "paper_rag"},
+    "learned_prior": {"alias": True},
 }
+PRIOR_ARMS = {"context": "prior_context", "filter": "prior_filter"}
 ORIGINAL_ARMS = ["paper_norag", "paper_rag", "confounder", "vote", "full"]
 
 
@@ -126,7 +139,35 @@ def settings(cfg: dict | None = None) -> dict:
     s["residual_max_lines"] = int(imp.get("residual_max_lines", 4))
     s["residual_min_rows"] = int(imp.get("residual_min_rows", 4))
     s["residual_band"] = tuple(imp.get("residual_band", (5, 95)))
+    s["prior_variant"] = imp.get("prior_variant")
+    s["prior_threshold"] = imp.get("prior_threshold")
+    s["prior_exclude_seeds"] = [int(x) for x in imp.get("prior_exclude_seeds") or []]
     return s
+
+
+def resolve_arms(names: list[str], s: dict) -> list[str]:
+    """Replace the alias learned_prior by the chosen variant's arm; put paper_rag before
+    prior_filter (the filter is applied to paper_rag's answers)."""
+    out = []
+    for n in names:
+        if ARMS[n].get("alias"):
+            v = s.get("prior_variant")
+            if v not in PRIOR_ARMS:
+                raise SystemExit("learned_prior: set improvement.prior_variant (context or filter) in "
+                                 "config.yaml first; it is chosen on the dev set "
+                                 "(report/preregistration.md part B)")
+            print(f"learned_prior = {PRIOR_ARMS[v]} (config improvement.prior_variant: {v})")
+            n = PRIOR_ARMS[v]
+        if n not in out:
+            out.append(n)
+    for n in list(out):
+        src = ARMS[n].get("derived_from")
+        if src and src not in out[:out.index(n)]:
+            if src in out:
+                out.remove(src)
+            out.insert(out.index(n), src)
+            print(f"{n} needs the answers of {src}: {src} is run (or reused) first")
+    return out
 
 
 def arm_version(name: str, s: dict) -> str:
@@ -239,6 +280,64 @@ def evaluation_set(s: dict, specs: dict) -> list[dict]:
     return rows
 
 
+def drawn_sample_keys(seed: int, s: dict, specs: dict, tables: Path | None = None) -> set:
+    """Keys of the test sample `--seed seed` draws (or drew): its saved
+    experiment_rules.csv if present, else the same draw computed in memory (nothing saved)."""
+    tables = tables or ROOT / "results" / "tables"
+    saved = _keys_of(tables / f"test_seed{seed}" / "experiment_rules.csv")
+    if saved:
+        return saved
+    used = used_rule_keys(seed, tables)
+    draw = evaluation_set({**s, "seed": seed, "exclude_keys": set().union(*used.values())}, specs)
+    return {_rule_key(r["file"], r["antecedent"], r["consequent"]) for r in draw}
+
+
+def prior_excluded_keys(s: dict, specs: dict, tables: Path | None = None) -> dict:
+    """Rules that must never train the learned prior: the dev sample, every saved test
+    sample (test_seed*/) and the pre-registered test draws (improvement.prior_exclude_seeds)."""
+    tables = tables or ROOT / "results" / "tables"
+    out = used_rule_keys(-1, tables)                    # dev + every saved test_seed*/
+    for seed in s.get("prior_exclude_seeds") or []:
+        name = f"test_seed{seed}"
+        if not out.get(name):
+            out[name] = drawn_sample_keys(seed, s, specs, tables)
+    return out
+
+
+def prior_pool(s: dict, specs: dict, tables: Path | None = None) -> tuple[list[dict], dict]:
+    """Training pool of the learned prior: every labelled rule of the fault files except
+    the excluded samples. Returns (rules with "file", {source: number excluded})."""
+    excluded = prior_excluded_keys(s, specs, tables)
+    keys = set().union(*excluded.values())
+    pool = []
+    for fault, stem in lb.FAULT_FILES.items():
+        for r in labelled_rules(fault, stem, specs):
+            if r.get("label") is not None and _rule_key(stem, r["antecedent"], r["consequent"]) not in keys:
+                pool.append({k: r[k] for k in ("antecedent", "consequent", "support", "confidence",
+                                                "lift", "label")} | {"file": stem})
+    return pool, {k: len(v) for k, v in excluded.items()}
+
+
+_PRIOR_MODELS: dict = {}
+
+
+def prior_models(s: dict, specs: dict) -> dict:
+    """Leave-one-fault-out models of the learned prior (fitted once per process)."""
+    key = tuple(s.get("prior_exclude_seeds") or [])
+    if key not in _PRIOR_MODELS:
+        from src import learned_prior as lp
+        pool, excluded = prior_pool(s, specs)
+        print(f"learned prior: training pool {len(pool)} labelled rules "
+              f"(excluded {', '.join(f'{k}: {v}' for k, v in excluded.items())})")
+        _PRIOR_MODELS[key] = lp.fit_leave_one_fault_out(pool)
+    return _PRIOR_MODELS[key]
+
+
+def rule_priors(rules: list[dict], s: dict, specs: dict):
+    from src import learned_prior as lp
+    return lp.priors(rules, prior_models(s, specs))
+
+
 # ---------------------------------------------------------------------------
 # Context lines
 # ---------------------------------------------------------------------------
@@ -293,6 +392,13 @@ def residual_lines(rule: dict, s: dict, specs: dict) -> list[str]:
                              residual_reference(s), s["residual_max_lines"], s["residual_min_rows"])
 
 
+def prior_line(rule: dict, s: dict, specs: dict) -> str:
+    """Variant (a): the learned prior of the rule, from the model that never saw its file."""
+    from src import learned_prior as lp
+    m = prior_models(s, specs)[rule["file"]]
+    return lp.context_line(float(m.predict([rule])[0]), m.base_rate)
+
+
 def make_extra_lines(arm: dict, s: dict, specs: dict, version: str | None = None):
     version = version or arm.get("version") or s["prompt_version"]
 
@@ -305,6 +411,8 @@ def make_extra_lines(arm: dict, s: dict, specs: dict, version: str | None = None
                 lines.append(line)
         if arm.get("residual"):
             lines += residual_lines(rule, s, specs)
+        if arm.get("prior") == "context":
+            lines.append(prior_line(rule, s, specs))
         return lines
     return fn
 
@@ -385,6 +493,38 @@ def run_arm(plan: dict, force: bool = False) -> pd.DataFrame:
         prompts=plan["prompts"],
         fingerprint=plan["fingerprint"],
     )
+
+
+def filter_arm(source: pd.DataFrame, prior, threshold: float, source_fp: str) -> pd.DataFrame:
+    """Variant (b): paper_rag's answers, with every anomaly answer (to_prediction > 0) of a
+    rule whose learned prior is below `threshold` replaced by label 0. No LLM call."""
+    df = source.copy()
+    df["prior"] = [float(prior[int(i)]) for i in df["rule_id"]]
+    pred = [ev.to_prediction({"validity": r.validity, "label": r.label} if not bool(r.failed) else None)
+            for r in df.itertuples()]
+    drop = (np.array(pred) > 0) & (df["prior"].to_numpy() < threshold)
+    df.loc[drop, "validity"] = False
+    df.loc[drop, "label"] = 0
+    df.loc[drop, "reason"] = "[dropped by learned prior] " + df.loc[drop, "reason"].astype(str)
+    df["fingerprint"] = f"{source_fp}|prior_filter@{threshold:g}"
+    return df
+
+
+def prior_threshold(s: dict, y_true: list, source: pd.DataFrame, prior, dev: bool) -> float:
+    """The filter threshold: fixed in config, or (dev set only) chosen by the
+    pre-registered rule learned_prior.choose_threshold."""
+    from src import learned_prior as lp
+    if s.get("prior_threshold") is not None:
+        return float(s["prior_threshold"])
+    if not dev:
+        raise SystemExit("prior_filter on a test sample needs improvement.prior_threshold in "
+                         "config.yaml (chosen on the dev set before the test)")
+    table = lp.threshold_table(y_true, predictions_by_run(source, len(y_true)), prior)
+    table.to_csv(TABLES / "prior_threshold_dev.csv", index=False)
+    t = lp.choose_threshold(table)
+    print(f"  prior_filter: threshold chosen on dev = {t} "
+          f"(highest macro-F1; table in {_rel(TABLES / 'prior_threshold_dev.csv')})")
+    return t
 
 
 def predictions_by_run(df: pd.DataFrame, n_rules: int) -> list[list[int]]:
@@ -650,6 +790,7 @@ def main(argv=None):
         from src import llm_diagnose as llm
         llm.RESULTS_DIR = TABLES
 
+    arms = resolve_arms(args.arms, s)
     rules = evaluation_set(s, specs)
     y_true = [r["label"] for r in rules]
     TABLES.mkdir(parents=True, exist_ok=True)
@@ -664,7 +805,10 @@ def main(argv=None):
     # table is reported at once and not after an hour of running the other arms.
     force = args.force or args.dry_run
     plans = {}
-    for name in args.arms:
+    for name in arms:
+        if ARMS[name].get("derived_from"):
+            print(f"  {name}: derived from {ARMS[name]['derived_from']} (no LLM call)")
+            continue
         plans[name] = plan_arm(name, rules, s, specs)
         print(f"  {name}: {plans[name]['status']} (prompt version {plans[name]['version']}, "
               f"fingerprint {plans[name]['fingerprint']})")
@@ -674,9 +818,20 @@ def main(argv=None):
 
     rows = [score_threshold(rules, y_true)]
     runs_by_arm = {}
-    for name in args.arms:
+    tables_by_arm = {}
+    for name in arms:
         print(f"\narm {name} {ARMS[name]}")
-        df = run_arm(plans[name], force=force)
+        if ARMS[name].get("prior") == "filter":
+            src = ARMS[name]["derived_from"]
+            prior = rule_priors(rules, s, specs)
+            t = prior_threshold(s, y_true, tables_by_arm[src], prior, dev=args.seed is None)
+            df = filter_arm(tables_by_arm[src], prior, t, plans[src]["fingerprint"])
+            df.to_csv(TABLES / f"llm_{name}.csv", index=False)
+            print(f"  {name}: threshold {t}, {int((prior < t).sum())} rules below it; "
+                  f"saved {_rel(TABLES / f'llm_{name}.csv')}")
+        else:
+            df = run_arm(plans[name], force=force)
+        tables_by_arm[name] = df
         rows.append(score_arm(name, df, y_true))
         runs_by_arm[name] = prediction_runs(name, df, len(rules))
     summary = pd.DataFrame(rows)
@@ -689,8 +844,9 @@ def main(argv=None):
     if len(sig):
         sig.to_csv(TABLES / "significance.csv", index=False)
         print(f"saved {(TABLES / 'significance.csv').relative_to(ROOT)}")
-        if "residual" in runs_by_arm and REFERENCE in runs_by_arm:
-            print("\n" + format_verdict(prereg_verdict(sig)))
+        for arm in ("residual", "prior_context", "prior_filter"):
+            if arm in runs_by_arm and REFERENCE in runs_by_arm:
+                print("\n" + format_verdict(prereg_verdict(sig, arm)))
 
 
 if __name__ == "__main__":
