@@ -14,6 +14,14 @@ thinking off on the OpenAI-compatible endpoint (about 1 s instead of about 20 s 
 extra_body={"think": False} and "/no_think" in the message were both ignored.
 Any <think>...</think> block that still appears in the answer is stripped before parsing.
 
+Prompt versions (config.yaml -> llm.prompt_version, default "paper"; see src/rag.py):
+  "paper"  the prompt as reproduced before PR #36: label 0 "Invalid rules", no category
+           definitions, the paper's knowledge base and retrieval.
+  "fixed"  PR #36: label 0 "Normal operation", category definitions in [User], the
+           corrected knowledge base and equipment query.
+The version is part of prompt_fingerprint(), so a table made with one version is never
+reused for the other.
+
 Owner: Member C
 """
 
@@ -45,6 +53,26 @@ SETTINGS = {
 # Extra request arguments that switch reasoning off (see module docstring).
 NO_THINKING = {"reasoning_effort": "none"}
 
+VERSIONS = ("paper", "fixed")
+DEFAULT_VERSION = _CONFIG["llm"].get("prompt_version", "paper")
+
+
+def _version(version):
+    version = version or DEFAULT_VERSION
+    if version not in VERSIONS:
+        raise ValueError(f"unknown prompt version {version!r}; use one of {VERSIONS}")
+    return version
+
+
+# Label names of the "paper" prompt (before PR #36).
+PAPER_LABELS = {
+    0: "0 Invalid rules",
+    1: "1 Design anomaly",
+    2: "2 Operational anomaly",
+    3: "3 Performance degradation",
+}
+
+# Label names of the "fixed" prompt (also used to parse answers of both versions).
 LABELS = {
     0: "0 Normal operation",
     1: "1 Design anomaly",
@@ -52,8 +80,8 @@ LABELS = {
     3: "3 Performance degradation",
 }
 
-# Short definitions, given in the [User] block of EVERY prompt (all arms, with and without
-# RAG). The paper's prompt lists only the label names; a 4B model cannot guess what we
+# Short definitions, given in the [User] block of every "fixed" prompt (all arms, with and
+# without RAG). The paper's prompt lists only the label names; a 4B model cannot guess what we
 # mean by them, and with top-k retrieval the definitions were never retrieved.
 # Label 0 was "Invalid rules" in the paper. Our ground-truth label 0 is a rule whose
 # behaviour did not change with the fault, i.e. normal operation, so it is named that way.
@@ -116,7 +144,7 @@ def _context_lines(context):
     return [c["text"] if isinstance(c, dict) else str(c) for c in context]
 
 
-def build_prompt(rule_text, context, extra_lines=None):
+def build_prompt(rule_text, context, extra_lines=None, version=None):
     """The paper's 4-part prompt as chat messages.
 
     [System] -> system message. [Rule], [Context], [User] -> one user message.
@@ -124,10 +152,26 @@ def build_prompt(rule_text, context, extra_lines=None):
                  empty/None gives "[Context] None" (the no-knowledge setting).
     extra_lines: optional list of extra strings appended to [Context] as bullets.
                  Hook for Member D (e.g. confounder evidence); no other effect.
+    version:     "paper" or "fixed" [User] block (module docstring); default from config.
     Returns a list of {"role", "content"} dicts ready for the chat API.
     """
     lines = _context_lines(context) + list(extra_lines or [])
     context_block = "\n".join(f"- {line}" for line in lines) if lines else "None"
+    if _version(version) == "paper":
+        labels = ", ".join(f'"{v}"' for v in PAPER_LABELS.values())
+        user = (
+            f"[Rule]\n{rule_text}\n\n"
+            f"[Context]\n{context_block}\n\n"
+            "[User]\nPlease reply in JSON with three fields: "
+            '1. "validity": true or false; '
+            f'2. "label": one of {{{labels}}}; '
+            f'3. "reason": concise (<={SETTINGS["max_reason_words"]} words) explanation. '
+            # Added after the first test: the model read "validity" as "the rule is true".
+            "validity is true only if the rule indicates an anomaly (labels 1-3); "
+            "for label 0 it is false."
+        )
+        return [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user}]
     labels = ", ".join(f'"{v}"' for v in LABELS.values())
     definitions = "\n".join(f"- {LABELS[k]}: {d}" for k, d in CATEGORY_DEFINITIONS.items())
     user = (
@@ -246,40 +290,46 @@ def classify_rule(prompt, temperature=None, top_p=None, model=None):
 # Many rules
 # ---------------------------------------------------------------------------
 
-def build_prompts(rules, use_rag=True, extra_lines_fn=None):
+def build_prompts(rules, use_rag=True, extra_lines_fn=None, version=None):
     """Prompt for every rule, exactly as classify_all sends it.
 
     Returns a list of (prompt, sources) pairs; `sources` names the retrieved chunks
     ("file#id; ..."), empty without RAG. Retrieval is deterministic, so building the
     prompts first lets run_experiment fingerprint them before any LLM call.
+    version: prompt version ("paper" / "fixed") of the [User] block, the knowledge base
+    and the retrieval query.
     """
+    version = _version(version)
     if use_rag:
         from src import rag
     out = []
     for rule in rules:
         rule_text = rule_to_text(rule)
         if use_rag:
-            chunks = rag.retrieve(rule_text)
-            context = rag.describe_variables(rule_text) + [c["text"] for c in chunks]
+            chunks = rag.retrieve(rule_text, version=version)
+            context = rag.describe_variables(rule_text, version=version) + [c["text"] for c in chunks]
             sources = "; ".join(f"{c['source']}#{c['id']}" for c in chunks)
         else:
             context, sources = [], ""
         extra = extra_lines_fn(rule) if extra_lines_fn else None
-        out.append((build_prompt(rule_text, context, extra), sources))
+        out.append((build_prompt(rule_text, context, extra, version), sources))
     return out
 
 
-def prompt_fingerprint(prompts, runs, temperature=None, top_p=None, model=None, keys=None):
+def prompt_fingerprint(prompts, runs, temperature=None, top_p=None, model=None, keys=None,
+                       version=None):
     """Short hash of everything that decides the LLM's answers for one arm.
 
     Covers every prompt (rule text, retrieved knowledge, glossary lines, extra context,
     instructions), the rule identities `keys` (e.g. file names, so the same rule text
-    from another file counts as different), the model, temperature, top_p and the number
-    of runs. `prompts` is the output of build_prompts() or a plain list of prompts.
+    from another file counts as different), the prompt version, the model, temperature,
+    top_p and the number of runs. `prompts` is the output of build_prompts() or a plain
+    list of prompts.
     """
     import hashlib
     msgs = [p[0] if isinstance(p, tuple) else p for p in prompts]
     payload = {
+        "prompt_version": _version(version),
         "prompts": msgs,
         "keys": list(keys) if keys is not None else None,
         "model": model or SETTINGS["model"],
@@ -292,7 +342,8 @@ def prompt_fingerprint(prompts, runs, temperature=None, top_p=None, model=None, 
 
 
 def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=None,
-                 temperature=None, top_p=None, verbose=True, prompts=None, fingerprint=None):
+                 temperature=None, top_p=None, verbose=True, prompts=None, fingerprint=None,
+                 version=None):
     """Classify every rule `runs` times; one DataFrame row per (rule, run).
 
     use_rag=True:   context = variable definitions from the glossary + top-k chunks
@@ -306,6 +357,7 @@ def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=N
                  extra_lines_fn are then not used again).
     fingerprint: optional prompt_fingerprint(); stored in every row (column
                  "fingerprint") so a cached table can be checked before it is reused.
+    version:     prompt version used when the prompts are built here.
     """
     import pandas as pd
     from tqdm.auto import tqdm
@@ -313,7 +365,7 @@ def classify_all(rules, runs=None, use_rag=True, extra_lines_fn=None, out_name=N
     runs = runs or SETTINGS["runs"]
     # Retrieval is deterministic, so it is done once per rule, not per run.
     if prompts is None:
-        prompts = build_prompts(rules, use_rag, extra_lines_fn)
+        prompts = build_prompts(rules, use_rag, extra_lines_fn, version)
     if len(prompts) != len(rules):
         raise ValueError(f"{len(prompts)} prompts for {len(rules)} rules")
 

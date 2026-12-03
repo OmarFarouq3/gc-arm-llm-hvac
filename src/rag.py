@@ -36,7 +36,14 @@ low delta T were never retrieved. Two principled changes:
      which every arm receives). Excluded files: config.yaml -> rag.exclude_from_index.
      HTML comments (<!-- ... -->) in the knowledge base are notes, not knowledge.
 
-Retrieval frequency on the development set:  python -m src.rag --report
+Prompt versions (config.yaml -> llm.prompt_version; every function takes `version`):
+  "paper"  the method as reproduced before PR #36: knowledge_base/paper/ (a frozen copy),
+           only the glossary is excluded from the index, and the query is the rule text
+           plus its glossary lines (the old query described above).
+  "fixed"  the changes a) and b) above, on knowledge_base/.
+The version is part of every prompt fingerprint (src/llm_diagnose.py).
+
+Retrieval frequency on the development set:  python -m src.rag --report [--version fixed]
 
 Owner: Member C
 """
@@ -62,11 +69,25 @@ GLOSSARY_FILE = "glossary.md"
 _CONFIG = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
 DEFAULT_MODEL = _CONFIG["rag"]["embedding_model"]
 DEFAULT_TOP_K = _CONFIG["rag"]["top_k"]
-INDEX_EXCLUDE = tuple(_CONFIG["rag"].get("exclude_from_index") or (GLOSSARY_FILE,))
+VERSIONS = ("paper", "fixed")
+DEFAULT_VERSION = (_CONFIG.get("llm") or {}).get("prompt_version", "paper")
+KB_DIRS = {"paper": KB_DIR / "paper", "fixed": KB_DIR}
+_EXCLUDE_CFG = _CONFIG["rag"].get("exclude_from_index") or {}
+if not isinstance(_EXCLUDE_CFG, dict):          # older config: one list for every version
+    _EXCLUDE_CFG = {v: _EXCLUDE_CFG for v in VERSIONS}
+INDEX_EXCLUDES = {v: tuple(_EXCLUDE_CFG.get(v) or (GLOSSARY_FILE,)) for v in VERSIONS}
+INDEX_EXCLUDE = INDEX_EXCLUDES["fixed"]
 
-# Loaded once per Python process (see _get_index / _get_model).
+# Loaded once per Python process (see _get_index / _get_model); one index per version.
 _models = {}
-_state = {"index": None, "chunks": None}
+_state = {}
+
+
+def _version(version):
+    version = version or DEFAULT_VERSION
+    if version not in VERSIONS:
+        raise ValueError(f"unknown prompt version {version!r}; use one of {VERSIONS}")
+    return version
 
 
 # ---------------------------------------------------------------------------
@@ -131,12 +152,13 @@ def _embed(texts, model_name):
     return np.asarray(vecs, dtype="float32")
 
 
-def build_index(chunks, model_name=DEFAULT_MODEL, cache_dir=CACHE_DIR):
+def build_index(chunks, model_name=DEFAULT_MODEL, cache_dir=CACHE_DIR, version=None):
     """Embed the chunks and build a FAISS inner-product index.
 
     The cache key is a hash of the model name and all chunk texts, so editing any
     knowledge-base file (or switching model) triggers a rebuild automatically.
-    Returns the FAISS index; row i of the index is chunks[i].
+    Returns the FAISS index; row i of the index is chunks[i]. The index becomes the
+    one retrieve() uses for `version`.
     """
     import faiss
 
@@ -154,24 +176,33 @@ def build_index(chunks, model_name=DEFAULT_MODEL, cache_dir=CACHE_DIR):
         cache_dir.mkdir(parents=True, exist_ok=True)
         faiss.write_index(index, str(index_path))
 
-    _state.update(index=index, chunks=chunks, model=model_name)
+    _state[_version(version)] = {"index": index, "chunks": chunks, "model": model_name}
     return index
 
 
-def _get_index():
-    """Return (index, chunks), building / loading the default index on first use."""
-    if _state["index"] is None:
-        build_index(load_documents(), DEFAULT_MODEL)
-    return _state["index"], _state["chunks"]
+def documents(version=None):
+    """The chunks that are indexed for a prompt version."""
+    version = _version(version)
+    return load_documents(KB_DIRS[version], INDEX_EXCLUDES[version])
+
+
+def _get_index(version=None):
+    """Return (index, chunks, model) of a version, building / loading it on first use."""
+    version = _version(version)
+    if version not in _state:
+        build_index(documents(version), DEFAULT_MODEL, version=version)
+    st = _state[version]
+    return st["index"], st["chunks"], st["model"]
 
 
 # ---------------------------------------------------------------------------
 # 3. Glossary lookup for variable codes
 # ---------------------------------------------------------------------------
 
-def _load_glossary(folder=KB_DIR):
-    """{"CT_SW_TEMP": "water leaving ... (degF)", ...} from glossary.md."""
-    path = Path(folder) / GLOSSARY_FILE
+def _load_glossary(folder=None, version=None):
+    """{"CT_SW_TEMP": "water leaving ... (degF)", ...} from the version's glossary.md
+    (`folder` overrides the version's knowledge-base folder)."""
+    path = Path(folder or KB_DIRS[_version(version)]) / GLOSSARY_FILE
     glossary = {}
     if path.exists():
         for line in path.read_text(encoding="utf-8").splitlines():
@@ -216,7 +247,7 @@ EQUIPMENT = (
 )
 
 
-def retrieval_query(rule_text):
+def retrieval_query(rule_text, version=None):
     """What the rule is about, in words: its equipment, then the short name of each variable.
 
     e.g. "Antecedent: CT_FAN_SPD_1=>=0.9; Consequent: CT_SW_TEMP_1=>=71.2; ..." ->
@@ -224,8 +255,13 @@ def retrieval_query(rule_text):
           temperature of a cooling tower"
     Numbers, units and normal ranges are left out (see the module docstring).
     Falls back to the rule text when no code is known.
+    version "paper": the old query, rule text + one glossary line per variable.
     """
-    glossary = _load_glossary()
+    version = _version(version)
+    if version == "paper":
+        definitions = describe_variables(rule_text, version)
+        return rule_text + ("\n" + "\n".join(definitions) if definitions else "")
+    glossary = _load_glossary(version=version)
     equipment, names = [], []
     for code in _rule_codes(rule_text):
         for prefix, eq in EQUIPMENT:
@@ -243,11 +279,12 @@ def retrieval_query(rule_text):
     return "; ".join(equipment) + ". " + "; ".join(names)
 
 
-def describe_variables(text):
+def describe_variables(text, version=None):
     """Find variable codes in `text` and return one definition line per code,
     e.g. "CT_SW_TEMP_1 = water leaving (supply) temperature of a cooling tower (degF), unit 1".
-    Unknown names (e.g. the paper's "Cooling capacity") are skipped."""
-    glossary = _load_glossary()
+    Unknown names (e.g. the paper's "Cooling capacity") are skipped. Definitions come
+    from the glossary of the prompt version."""
+    glossary = _load_glossary(version=version)
     lines = []
     for code in _rule_codes(text):
         definition, unit = _glossary_entry(code, glossary)   # unit number _1.._3 stripped
@@ -260,20 +297,23 @@ def describe_variables(text):
 # 4. Retrieval
 # ---------------------------------------------------------------------------
 
-def retrieve(rule_text, k=DEFAULT_TOP_K):
+def retrieve(rule_text, k=None, version=None):
     """Return the k knowledge chunks most similar to the rule.
 
-    The query is retrieval_query(rule_text): the rule's equipment and variable names
-    in words (see the module docstring for why not the raw rule text).
+    The query is retrieval_query(rule_text, version): for "fixed" the rule's equipment
+    and variable names in words (see the module docstring for why not the raw rule
+    text); for "paper" the rule text plus its glossary lines.
     Each result is a chunk dict with an extra "score" (cosine similarity).
     """
-    index, chunks = _get_index()
-    query = retrieval_query(rule_text)
-    scores, ids = index.search(_embed([query], _state["model"]), min(k, len(chunks)))
+    k = k or DEFAULT_TOP_K
+    index, chunks, model = _get_index(version)
+    query = retrieval_query(rule_text, version)
+    scores, ids = index.search(_embed([query], model), min(k, len(chunks)))
     return [{**chunks[i], "score": float(s)} for s, i in zip(scores[0], ids[0]) if i >= 0]
 
 
-def retrieval_report(rules_csv=ROOT / "results" / "tables" / "experiment_rules.csv", k=DEFAULT_TOP_K):
+def retrieval_report(rules_csv=ROOT / "results" / "tables" / "experiment_rules.csv", k=DEFAULT_TOP_K,
+                     version=None):
     """How often each knowledge chunk is retrieved for the rules in `rules_csv`.
 
     Uses only the rule text (never the labels). Returns a DataFrame with one row per
@@ -282,12 +322,12 @@ def retrieval_report(rules_csv=ROOT / "results" / "tables" / "experiment_rules.c
     import pandas as pd
     from src.llm_diagnose import rule_to_text
     df = pd.read_csv(rules_csv)
-    _, chunks = _get_index()
+    _, chunks, _ = _get_index(version)
     counts = {c["id"]: 0 for c in chunks}
     for r in df.itertuples():
         rule = {"antecedent": r.antecedent.split(" AND "), "consequent": r.consequent.split(" AND "),
                 "support": r.support, "confidence": r.confidence, "lift": r.lift}
-        for c in retrieve(rule_to_text(rule), k):
+        for c in retrieve(rule_to_text(rule), k, version):
             counts[c["id"]] += 1
     rep_ = pd.DataFrame([{"source": c["source"], "id": c["id"], "section": c["section"],
                           "retrieved": counts[c["id"]], "share_of_rules": counts[c["id"]] / len(df),
@@ -302,10 +342,11 @@ if __name__ == "__main__":
                     help="retrieval frequency per chunk on results/tables/experiment_rules.csv")
     ap.add_argument("--rules", default=str(ROOT / "results" / "tables" / "experiment_rules.csv"))
     ap.add_argument("--out", help="also save the report as CSV")
+    ap.add_argument("--version", choices=VERSIONS, default=DEFAULT_VERSION)
     args = ap.parse_args()
     if args.report:
         import pandas as pd
-        rep_ = retrieval_report(args.rules)
+        rep_ = retrieval_report(args.rules, version=args.version)
         pd.set_option("display.width", 220, "display.max_colwidth", 90, "display.max_rows", 200)
         print(rep_.drop(columns="section").to_string(index=False))
         print("\nby file:\n" + rep_.groupby("source")["retrieved"].sum().to_string())
@@ -314,6 +355,6 @@ if __name__ == "__main__":
             rep_.to_csv(args.out, index=False)
     else:
         q = "Antecedent: CT_FAN_SPD_1=>=0.9; Consequent: CT_SW_TEMP_1=>=71.2"
-        print("query:", retrieval_query(q))
-        for c in retrieve(q):
+        print("query:", retrieval_query(q, args.version))
+        for c in retrieve(q, version=args.version):
             print(f"{c['score']:.3f}  [{c['source']}]  {c['text'][:100]}")
